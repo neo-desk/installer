@@ -29,6 +29,7 @@ use neo_desktop::update::{Channel, Record, Release};
 use neo_desktop::{Desktop, DesktopMsg};
 use neo_xtask::catalog::{self, Listing};
 use neo_xtask::launcher::{self, Installed};
+use neo_xtask::uninstall::{Kind, Trace};
 use serde_json::json;
 
 use world::World;
@@ -47,6 +48,19 @@ enum Msg {
     Installed(usize, Result<Record, String>),
     /// Have the app follow another channel.
     Channel(usize, Channel),
+    /// Ask before removing these apps; reinstalling them after if `true`.
+    Remove(Vec<usize>, bool),
+    /// Ask before reinstalling every installed app.
+    ReinstallAll,
+    /// Whether settings and data go too, in what is being asked.
+    WithData(bool),
+    /// Do what was asked.
+    Confirm,
+    /// Put the question away and do nothing.
+    Cancel,
+    /// What removing, and reinstalling if asked, came to: the version put
+    /// back, or none for an app only removed.
+    Removed(usize, Result<Option<Record>, String>),
     /// The Settings entry and panel every Neo app has.
     Desktop(DesktopMsg),
 }
@@ -63,6 +77,8 @@ fn commands() -> Commands<Msg> {
             let channel = a.text(1)?;
             Ok(Msg::Channel(app_index(&a.text(0)?)?, Channel::parse(&channel).ok_or_else(|| format!("{channel} is not a channel: stable or nightly"))?))
         })
+        .with("uninstall", "APP", "Asks before removing every copy of APP.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], false)))
+        .with("reinstall", "APP", "Asks before removing every copy of APP and installing it again.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], true)))
         .event("installed", "app, version, updated", "An app was installed, or updated (updated is true).")
         .event("failed", "app, error", "Installing or updating an app did not work.")
         .desktop(Msg::Desktop)
@@ -93,6 +109,23 @@ enum Work {
         restart: bool,
     },
     Failed(String),
+    /// Being removed, and installed again when `true`.
+    Removing(bool),
+    /// Removed, by this run of the Installer.
+    Gone,
+    /// Removed and installed again: the label of what was put back.
+    Reinstalled(String),
+    /// Removing it did not work, or reinstalling it.
+    NotRemoved(String),
+}
+
+/// A question before apps are removed: which, what of them was found,
+/// and whether their settings and data go too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ask {
+    apps: Vec<(usize, Vec<Trace>)>,
+    again: bool,
+    with_data: bool,
 }
 
 /// One app, as the Installer shows it.
@@ -148,13 +181,25 @@ impl Row {
     }
 
     fn busy(&self) -> bool {
-        matches!(self.work, Work::Installing(_))
+        matches!(self.work, Work::Installing(_) | Work::Removing(_))
+    }
+
+    /// Whether it can be uninstalled or reinstalled from here: an app that
+    /// is here, other than the Installer, which updates itself.
+    fn removable(&self) -> bool {
+        self.here.is_some() && self.app.app.bin != "neo-installer" && !self.busy()
+    }
+
+    /// An app open in a window, which is to be quit before it is removed;
+    /// one running in the background is closed for it.
+    fn open_in_a_window(&self) -> bool {
+        self.running && !self.app.app.background
     }
 
     /// The version on this computer, said for the user.
     fn installed_label(&self) -> String {
         match (&self.here, &self.work) {
-            (_, Work::Done { label, .. }) => label.clone(),
+            (_, Work::Done { label, .. } | Work::Reinstalled(label)) => label.clone(),
             (None, _) => "Not installed".into(),
             (Some(i), _) => i.record.as_ref().map_or_else(|| "Version not known yet".into(), Record::label),
         }
@@ -167,12 +212,14 @@ struct Board {
     world: Arc<dyn World>,
     /// For the threads that look and install to answer through.
     proxy: Option<Proxy<Msg>>,
+    /// The question before removing apps, while it is being asked.
+    ask: Option<Ask>,
 }
 
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
         let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
-        let mut board = Self { rows, world, proxy: None };
+        let mut board = Self { rows, world, proxy: None, ask: None };
         board.scan();
         board
     }
@@ -279,6 +326,52 @@ impl Board {
                 self.look_at(app, channel);
                 true
             }
+            Msg::Remove(apps, again) => {
+                let apps: Vec<(usize, Vec<Trace>)> = apps.into_iter().filter(|&i| self.rows.get(i).is_some_and(Row::removable)).map(|i| (i, self.world.traces(self.rows[i].app))).collect();
+                if apps.is_empty() {
+                    return false;
+                }
+                self.ask = Some(Ask { apps, again, with_data: false });
+                true
+            }
+            Msg::ReinstallAll => {
+                let all = (0..self.rows.len()).filter(|&i| self.rows[i].removable()).collect();
+                self.step(Msg::Remove(all, true))
+            }
+            Msg::WithData(on) => match &mut self.ask {
+                Some(ask) if ask.with_data != on => {
+                    ask.with_data = on;
+                    true
+                }
+                _ => false,
+            },
+            Msg::Cancel => self.ask.take().is_some(),
+            Msg::Confirm => {
+                let (Some(ask), Some(proxy)) = (self.ask.take(), self.proxy.clone()) else { return false };
+                for (i, _) in ask.apps {
+                    let row = &mut self.rows[i];
+                    if row.open_in_a_window() || row.busy() {
+                        continue;
+                    }
+                    row.work = Work::Removing(ask.again);
+                    let (world, app, proxy, again, with_data) = (self.world.clone(), row.app, proxy.clone(), ask.again, ask.with_data);
+                    std::thread::spawn(move || {
+                        let done = if again { world.reinstall(app, with_data).map(Some) } else { world.uninstall(app, with_data).map(|()| None) };
+                        proxy.send(Msg::Removed(i, done))
+                    });
+                }
+                true
+            }
+            Msg::Removed(i, done) => {
+                let Some(row) = self.rows.get_mut(i) else { return false };
+                row.work = match done {
+                    Ok(Some(record)) => Work::Reinstalled(record.label()),
+                    Ok(None) => Work::Gone,
+                    Err(e) => Work::NotRemoved(e),
+                };
+                self.scan();
+                true
+            }
             Msg::Desktop(_) => false,
         }
     }
@@ -327,7 +420,7 @@ impl Reactive for App {
         shared.emit(&done.filter_map(|(app, updated, r)| r.ok().map(|r| (app, updated, r))), "installed", |(app, updated, r)| json!({ "app": app, "version": r.label(), "updated": updated }));
         shared.emit(&done.filter_map(|(app, _, r)| r.err().map(|e| (app, e))), "failed", |(app, error)| json!({ "app": app, "error": error }));
 
-        let view = rows.map(|rows| page(&rows));
+        let view = board.map(|b| page(&b.rows, b.ask.as_ref()));
         let mut out = Outputs::new(shared.with_settings(&view, "Installer Settings", Msg::Desktop));
         let title = rows.map(|rows| match rows.iter().filter(|r| r.has_update()).count() {
             0 => "Installer".to_owned(),
@@ -364,6 +457,11 @@ fn primary(label: &str, msg: Option<Msg>) -> Element<Msg> {
 /// A secondary action: a flat pill.
 fn pill(child: impl Into<Element<Msg>>, msg: Option<Msg>) -> Element<Msg> {
     container(Button::new(child).kind(ButtonKind::Ghost).radius(PILL).padding([14.0, 7.0]).on_press_maybe(msg)).background(Background::Color(Color::hex(CHIP))).radius(PILL).into()
+}
+
+/// A quiet action: words that can be pressed, for what is done rarely.
+fn quiet(label: &str, msg: Msg) -> Element<Msg> {
+    Button::new(text(label).role(TextRole::Caption).tone(Tone::Muted)).kind(ButtonKind::Ghost).radius(PILL).padding([8.0, 3.0]).on_press(msg).into()
 }
 
 /// Stable or nightly, as a pair of pills in a pill.
@@ -406,6 +504,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
 
     let action: Element<Msg> = match (&r.work, r.offer(), &r.here) {
         (Work::Installing(_), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Installing").tone(Tone::Muted)), None),
+        (Work::Removing(again), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text(if *again { "Reinstalling" } else { "Removing" }).tone(Tone::Muted)), None),
         (_, Some(_), Some(_)) => primary("Update", Some(Msg::Install(i))),
         (_, Some(_), None) => primary("Install", Some(Msg::Install(i))),
         (_, None, Some(_)) if r.release().is_some() => {
@@ -432,13 +531,28 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
     // A line under it for what needs saying: a restart, or what went wrong.
     let note = match (&r.work, &r.look) {
         (Work::Failed(e), _) => Some((format!("Could not install: {e}."), Tone::Bad)),
+        (Work::NotRemoved(e), _) => Some((format!("Could not finish: {e}."), Tone::Bad)),
+        (Work::Gone, _) => Some((format!("{} was removed.", r.app.app.name), Tone::Muted)),
+        (Work::Reinstalled(label), _) => Some((format!("{label} was installed fresh."), Tone::Accent)),
         (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {} is open: restart it to use it, or use its Restart button.", r.app.app.name), Tone::Accent)),
         (_, Look::Failed(e)) if !r.unreleased() => Some((format!("Could not look at the {} channel: {e}.", r.channel.key()), Tone::Muted)),
         _ => None,
     };
     let mut body = column().spacing(10.0).width(Length::Fill).push(line);
+    let mut under = row().spacing(12.0).align(Align::Center).width(Length::Fill).padding([0.0, 0.0, 0.0, 60.0]);
+    let mut any = false;
     if let Some((words, tone)) = note {
-        body = body.push(container(text(words).role(TextRole::Caption).tone(tone)).padding([0.0, 0.0, 0.0, 60.0]));
+        under = under.push(container(text(words).role(TextRole::Caption).tone(tone)).width(Length::Fill));
+        any = true;
+    } else {
+        under = under.push(container(text("")).width(Length::Fill));
+    }
+    if r.removable() {
+        under = under.push(quiet("Reinstall", Msg::Remove(vec![i], true))).push(quiet("Uninstall", Msg::Remove(vec![i], false)));
+        any = true;
+    }
+    if any {
+        body = body.push(under);
     }
     card(body).padding([18.0, 14.0]).width(Length::Fill).into()
 }
@@ -455,7 +569,10 @@ fn section(title: &str, count: usize) -> Element<Msg> {
 
 /// The window: a heading with the whole picture and the buttons for all,
 /// then the apps, those with something to do first.
-fn page(rows: &[Row]) -> Element<Msg> {
+fn page(rows: &[Row], ask: Option<&Ask>) -> Element<Msg> {
+    if let Some(ask) = ask {
+        return frame(confirm(rows, ask));
+    }
     let installed = rows.iter().filter(|r| r.here.is_some()).count();
     let updates = rows.iter().filter(|r| r.has_update()).count();
     let checking = rows.iter().any(|r| r.look == Look::Checking);
@@ -472,6 +589,9 @@ fn page(rows: &[Row]) -> Element<Msg> {
         .spacing(8.0)
         .align(Align::Center)
         .push(pill(row().spacing(6.0).align(Align::Center).push(icon(icons::REFRESH_CW).size(14.0).tone(Tone::Muted)).push(text("Check again")), (!busy).then_some(Msg::Refresh)));
+    if rows.iter().filter(|r| r.removable()).count() > 1 {
+        actions = actions.push(pill(text("Reinstall all"), (!busy).then_some(Msg::ReinstallAll)));
+    }
     if ready > 0 {
         actions = actions.push(primary(&if ready == 1 { "Update".to_owned() } else { format!("Update all {ready}") }, Some(Msg::UpdateAll)));
     }
@@ -513,6 +633,66 @@ fn page(rows: &[Row]) -> Element<Msg> {
     container(body).background(Background::Color(Color::hex(WINDOW))).width(Length::Fill).height(Length::Fill).into()
 }
 
+/// The window around a page of its own.
+fn frame(child: impl Into<Element<Msg>>) -> Element<Msg> {
+    let body = column().width(Length::Fill).height(Length::Fill).padding([24.0, 28.0, 0.0, 28.0]).push(scrollable(container(child).padding([0.0, 0.0, 24.0, 0.0]).width(Length::Fill)).height(Length::Fill));
+    container(body).background(Background::Color(Color::hex(WINDOW))).width(Length::Fill).height(Length::Fill).into()
+}
+
+/// The question before apps are removed: everything of them that was
+/// found, so that it is seen before it goes, and whether their settings
+/// and data go too.
+fn confirm(rows: &[Row], ask: &Ask) -> Element<Msg> {
+    let home = neo_desktop::fs::home_dir();
+    let names: Vec<&str> = ask.apps.iter().map(|(i, _)| rows[*i].app.app.name).collect();
+    let (verb, title) = match (ask.again, names.as_slice()) {
+        (true, [one]) => ("Reinstall", format!("Reinstall {one}?")),
+        (false, [one]) => ("Uninstall", format!("Uninstall {one}?")),
+        (true, many) => ("Reinstall all", format!("Reinstall {} apps?", many.len())),
+        (false, many) => ("Uninstall all", format!("Uninstall {} apps?", many.len())),
+    };
+    let what = if ask.again {
+        "Every copy found below is removed, whether it came from a release or was built from source, and the newest release on each app's channel is installed in its place."
+    } else {
+        "Every copy found below is removed, whether it came from a release or was built from source."
+    };
+    let mut page = column().spacing(16.0).width(Length::Fill).push(column().spacing(6.0).push(text(title).role(TextRole::Heading)).push(text(what).role(TextRole::Caption).tone(Tone::Muted)));
+
+    let line = |t: &Trace, tone: Tone| -> Element<Msg> { row().spacing(10.0).push(container(text(t.what).role(TextRole::Caption).tone(tone)).width(200.0)).push(text(t.shown(&home)).role(TextRole::Caption).tone(tone)).into() };
+    let mut blocked = vec![];
+    let mut has_data = false;
+    for (i, traces) in &ask.apps {
+        let r = &rows[*i];
+        let block = column().spacing(6.0).width(Length::Fill).push(row().spacing(12.0).align(Align::Center).push(tile(r.app)).push(text(r.app.app.name).role(TextRole::Strong)));
+        let mut inner = column().spacing(4.0).padding([0.0, 0.0, 0.0, 56.0]);
+        let apps: Vec<&Trace> = traces.iter().filter(|t| t.kind == Kind::App).collect();
+        let data: Vec<&Trace> = traces.iter().filter(|t| t.kind == Kind::Data).collect();
+        for t in &apps {
+            inner = inner.push(line(t, Tone::Inherit));
+        }
+        if apps.is_empty() {
+            inner = inner.push(text("Nothing of the app itself was found.").role(TextRole::Caption).tone(Tone::Muted));
+        }
+        for t in &data {
+            inner = inner.push(line(t, if ask.with_data { Tone::Inherit } else { Tone::Faint }));
+        }
+        has_data |= !data.is_empty();
+        if r.open_in_a_window() {
+            blocked.push(r.app.app.name);
+            inner = inner.push(text(format!("{} is open. Quit it first, then press {verb} again.", r.app.app.name)).role(TextRole::Caption).tone(Tone::Bad));
+        } else if r.running {
+            inner = inner.push(text(format!("{} is running in the background, and is closed first.", r.app.app.name)).role(TextRole::Caption).tone(Tone::Muted));
+        }
+        page = page.push(card(block.push(inner)).padding([16.0, 14.0]).width(Length::Fill));
+    }
+    if has_data {
+        page = page.push(checkbox("Also remove their settings and data (shown dimmed above)", ask.with_data, Msg::WithData));
+    }
+    page = page.push(text("Your own documents, pictures and recordings, and the settings every Neo app shares, are left alone.").role(TextRole::Caption).tone(Tone::Muted));
+    let go = (blocked.len() < ask.apps.len()).then_some(Msg::Confirm);
+    page.push(row().spacing(8.0).push(pill(text("Cancel"), Some(Msg::Cancel))).push(primary(verb, go))).into()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
@@ -545,6 +725,8 @@ mod pretend {
         pub running: Vec<String>,
         pub installs: Mutex<Vec<String>>,
         pub nudged: Mutex<Vec<String>>,
+        /// What was removed: the app, and whether its data went too.
+        pub removed: Mutex<Vec<(String, bool)>>,
     }
 
     /// A release with every app's program for this computer.
@@ -585,6 +767,30 @@ mod pretend {
             let r = record(release, app.app.bin);
             self.here.lock().unwrap().insert(app.app.bin, r.clone());
             Ok(r)
+        }
+        fn traces(&self, app: &Listing) -> Vec<Trace> {
+            use neo_xtask::uninstall::Place;
+            let home = neo_desktop::fs::home_dir();
+            let mut out = vec![];
+            if self.here.lock().unwrap().contains_key(app.app.bin) {
+                out.push(Trace { place: Place::Path(home.join(format!("Applications/{}.app", app.app.name))), kind: Kind::App, what: "the app" });
+                out.push(Trace { place: Place::Path(home.join(format!("Applications/{}.app", app.app.former))), kind: Kind::App, what: "the app" });
+                out.push(Trace { place: Place::Path(home.join(format!(".cargo/bin/{}", app.app.bin))), kind: Kind::App, what: "a copy built with cargo" });
+                out.push(Trace { place: Place::Path(home.join(format!(".config/neo/updates/{}.build", app.app.bin))), kind: Kind::App, what: "its version notes" });
+                out.push(Trace { place: Place::Path(home.join(format!(".config/neo/apps/{}.toml", app.app.bin))), kind: Kind::Data, what: "its settings" });
+            }
+            out
+        }
+        fn uninstall(&self, app: &Listing, with_data: bool) -> Result<(), String> {
+            self.removed.lock().unwrap().push((app.app.bin.to_owned(), with_data));
+            self.here.lock().unwrap().remove(app.app.bin);
+            Ok(())
+        }
+        fn reinstall(&self, app: &Listing, with_data: bool) -> Result<Record, String> {
+            self.uninstall(app, with_data)?;
+            let channel = self.channels.lock().unwrap().get(app.app.bin).copied().unwrap_or_default();
+            let release = self.releases.get(&(app.app.bin, channel)).cloned().ok_or("no release")?;
+            self.install(app, &release)
         }
         fn running(&self) -> Vec<String> {
             self.running.clone()
@@ -671,6 +877,19 @@ fn snapshots(dir: std::path::PathBuf) {
         answer(&mut h, Msg::Looked(i, c, f));
     }
     save(&mut h, "installer-being-built");
+
+    // Reinstalling Files: what was found of it, from a release and from source.
+    let world = Arc::new(pretend::sample());
+    let mut h = harness(world.clone());
+    h.app().handle().board.with_mut(|b| b.proxy = None);
+    let found: Vec<_> = h.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+    for (i, c, f) in found {
+        answer(&mut h, Msg::Looked(i, c, f));
+    }
+    answer(&mut h, Msg::Remove(vec![app_index("files").unwrap(), app_index("code").unwrap()], true));
+    save(&mut h, "installer-reinstall");
+    answer(&mut h, Msg::WithData(true));
+    save(&mut h, "installer-reinstall-data");
 }
 
 #[cfg(test)]
@@ -718,6 +937,55 @@ mod tests {
         assert!(files.offer().is_none() && !files.has_update() && files.coming().is_some(), "installed: up to date, not an error");
         assert!(apollo.offer().is_none() && apollo.coming().is_some(), "not installed: nothing to install yet");
         assert!(row(&h, "code").has_update() && row(&h, "code").coming().is_none());
+    }
+
+    #[test]
+    fn uninstalling_asks_first_shows_what_goes_and_keeps_settings_unless_asked() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let files = app_index("files").unwrap();
+        answer(&mut h, Msg::Remove(vec![files], false));
+        let ask = h.app().handle().board.with(|b| b.ask.clone()).expect("asked first");
+        assert_eq!(ask.apps[0].1.len(), 5, "the copies, from a release and built from source, and its settings");
+        assert!(world.removed.lock().unwrap().is_empty(), "nothing is removed before the answer");
+        answer(&mut h, Msg::Cancel);
+        assert!(h.app().handle().board.with(|b| b.ask.is_none()) && world.removed.lock().unwrap().is_empty());
+
+        answer(&mut h, Msg::Remove(vec![files], false));
+        answer(&mut h, Msg::Confirm);
+        assert_eq!(row(&h, "files").work, Work::Removing(false));
+        // The thread's answer, as it would send it.
+        answer(&mut h, Msg::Removed(files, world.uninstall(&catalog::ALL[files], false).map(|()| None)));
+        let removed = world.removed.lock().unwrap().clone();
+        assert!(!removed.is_empty() && removed.iter().all(|r| r == &("neo-files".to_owned(), false)), "{removed:?}");
+        let r = row(&h, "files");
+        assert!(r.here.is_none() && r.work == Work::Gone, "removed, and said so");
+
+        // The Installer is not offered, as it updates itself; an app not here is not either.
+        assert!(!row(&h, "installer").removable() && !row(&h, "apollo").removable());
+        answer(&mut h, Msg::Remove(vec![app_index("installer").unwrap()], false));
+        assert!(h.app().handle().board.with(|b| b.ask.is_none()));
+    }
+
+    #[test]
+    fn reinstalling_all_waits_for_an_app_open_in_a_window_and_can_take_the_data() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        answer(&mut h, Msg::ReinstallAll);
+        let ask = h.app().handle().board.with(|b| b.ask.clone()).unwrap();
+        assert!(ask.again && ask.apps.len() == 11, "every app here but the Installer: {}", ask.apps.len());
+        answer(&mut h, Msg::WithData(true));
+        answer(&mut h, Msg::Confirm);
+        // NeoCode is open in a window: left as it is. The rest are under way.
+        assert_eq!(row(&h, "code").work, Work::Idle);
+        assert_eq!(row(&h, "files").work, Work::Removing(true));
+        let files = app_index("files").unwrap();
+        answer(&mut h, Msg::Removed(files, world.reinstall(&catalog::ALL[files], true).map(Some)));
+        assert_eq!(row(&h, "files").work, Work::Reinstalled("0.2.0".into()));
+        assert!(row(&h, "files").here.is_some());
+        assert_eq!(world.removed.lock().unwrap().last(), Some(&("neo-files".to_owned(), true)));
     }
 
     #[test]

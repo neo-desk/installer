@@ -5,6 +5,7 @@ use neo_desktop::control::ipc;
 use neo_desktop::update::{Channel, Record, Release};
 use neo_xtask::catalog::Listing;
 use neo_xtask::launcher::{self, Installed};
+use neo_xtask::uninstall::{self, Trace};
 use serde_json::json;
 
 pub trait World: Send + Sync {
@@ -18,6 +19,14 @@ pub trait World: Send + Sync {
     fn latest(&self, app: &Listing, channel: Channel) -> Result<Release, String>;
     /// Installs or updates the app to `release`: slow, so done in a thread.
     fn install(&self, app: &Listing, release: &Release) -> Result<Record, String>;
+    /// What the app has left on this computer: every copy, and its settings.
+    fn traces(&self, app: &Listing) -> Vec<Trace>;
+    /// Removes every copy of the app, and its settings and data when
+    /// `with_data`: done in a thread.
+    fn uninstall(&self, app: &Listing, with_data: bool) -> Result<(), String>;
+    /// Removes the app as `uninstall` does and installs its channel's
+    /// release again: slow, so done in a thread.
+    fn reinstall(&self, app: &Listing, with_data: bool) -> Result<Record, String>;
     /// The short names of the Neo apps running now.
     fn running(&self) -> Vec<String>;
     /// Asks a running app to look for its update, so that its own Restart
@@ -47,6 +56,18 @@ impl World for Real {
 
     fn install(&self, app: &Listing, release: &Release) -> Result<Record, String> {
         launcher::install(app, release)
+    }
+
+    fn traces(&self, app: &Listing) -> Vec<Trace> {
+        uninstall::traces(app, &uninstall::Places::here())
+    }
+
+    fn uninstall(&self, app: &Listing, with_data: bool) -> Result<(), String> {
+        uninstall::uninstall(app, with_data).map(|_| ())
+    }
+
+    fn reinstall(&self, app: &Listing, with_data: bool) -> Result<Record, String> {
+        launcher::reinstall(app, with_data)
     }
 
     fn running(&self) -> Vec<String> {
