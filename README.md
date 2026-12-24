@@ -16,6 +16,12 @@ cargo xtask install --from stable           # or install the newest release (or 
 cargo test
 ```
 
+## Getting it
+
+On a Mac, download `neo-installer-macos-aarch64.dmg` from the [latest release](https://github.com/neo-desk/installer/releases/latest), open it and drag Installer into Applications. That is the one install by hand: from then on the Installer updates itself, and installs and updates the other apps. It is not signed by Apple yet, so the first time it opens macOS blocks it; open it once more from System Settings ▸ Privacy & Security ▸ Open Anyway.
+
+On Linux and Windows, download the program for your computer from the same release (`neo-installer-linux-x86_64`, `neo-installer-linux-aarch64`, `neo-installer-windows-x86_64.exe`) and run it.
+
 ## Commands
 
 `neo run installer.refresh`, `installer.install APP`, `installer.update-all`, `installer.channel APP stable|nightly`; `neo watch installer installed failed` shows what it installs.
