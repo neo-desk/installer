@@ -28,7 +28,7 @@ use neo_desktop::reactive::Shared;
 use neo_desktop::update::{Channel, Record, Release};
 use neo_desktop::{Desktop, DesktopMsg};
 use neo_xtask::catalog::{self, Listing};
-use neo_xtask::launcher::Installed;
+use neo_xtask::launcher::{self, Installed};
 use serde_json::json;
 
 use world::World;
@@ -123,11 +123,18 @@ impl Row {
     /// The release to install: one newer than what is here, or any for an
     /// app that is not here.
     fn offer(&self) -> Option<&Release> {
-        let r = self.release()?;
+        let r = self.release().filter(|r| launcher::built_here(self.app, r))?;
         match &self.here {
             None => Some(r),
-            Some(i) => neo_xtask::launcher::is_update(i, r, self.channel).then_some(r),
+            Some(i) => launcher::is_update(self.app, i, r, self.channel).then_some(r),
         }
+    }
+
+    /// The release out on the channel that has no program for this
+    /// computer yet: its Mac build comes after the others, once one of
+    /// GitHub's Macs is free.
+    fn coming(&self) -> Option<&Release> {
+        self.release().filter(|r| !launcher::built_here(self.app, r))
     }
 
     fn has_update(&self) -> bool {
@@ -392,6 +399,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         (Look::Failed(_), _, _) => (installed, Tone::Muted),
         (Look::Found(_), Some(new), Some(_)) => (format!("{installed}  →  {}", new.label()), Tone::Accent),
         (Look::Found(_), Some(new), None) => (format!("{} available", new.label()), Tone::Muted),
+        (Look::Found(_), None, None) if r.coming().is_some() => (format!("{} on its way", r.coming().map(Release::label).unwrap_or_default()), Tone::Muted),
         (Look::Found(_), None, _) => (installed, Tone::Muted),
     };
     let versions = text(versions).role(TextRole::Caption).tone(tone).no_wrap();
@@ -405,6 +413,8 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
                 .padding([4.0, 7.0])
                 .into()
         }
+        // Out for other computers, and still being built for this one.
+        (_, None, None) if r.coming().is_some() => container(text("Being built").role(TextRole::Caption).tone(Tone::Faint).no_wrap()).padding([4.0, 7.0]).into(),
         // A channel that has had no release has nothing to install yet.
         (_, None, _) if r.unreleased() => container(text("No release yet").role(TextRole::Caption).tone(Tone::Faint).no_wrap()).padding([4.0, 7.0]).into(),
         (_, _, _) => pill(text("Check again").tone(Tone::Muted), Some(Msg::Refresh)),
@@ -523,6 +533,8 @@ mod pretend {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
+    use neo_desktop::update::{Asset, platform};
+
     use super::*;
 
     #[derive(Default)]
@@ -535,8 +547,19 @@ mod pretend {
         pub nudged: Mutex<Vec<String>>,
     }
 
+    /// A release with every app's program for this computer.
     pub fn release(channel: Channel, version: &str, commit: &str, date: &str) -> Release {
-        Release { channel, version: version.into(), commit: commit.into(), date: date.into(), assets: vec![] }
+        let assets = catalog::ALL
+            .iter()
+            .map(|l| Asset { app: l.app.bin.into(), name: l.app.name.into(), platform: platform(), file: format!("{}-{}", l.app.bin, platform()), sha256: "00".into(), size: 1 })
+            .collect();
+        Release { channel, version: version.into(), commit: commit.into(), date: date.into(), assets }
+    }
+
+    /// The same, before this computer's programs are built.
+    pub fn without_here(mut r: Release) -> Release {
+        r.assets.retain(|a| a.platform != platform());
+        r
     }
 
     pub fn record(r: &Release, bin: &str) -> Record {
@@ -633,6 +656,21 @@ fn snapshots(dir: std::path::PathBuf) {
     // Something for the window to draw again with.
     answer(&mut h, Msg::Desktop(DesktopMsg::CloseSettings));
     save(&mut h, "installer-updating");
+
+    // A new release out for other computers, still being built for this one.
+    let mut world = pretend::sample();
+    let newer = pretend::without_here(pretend::release(Channel::Stable, "0.3.0", "c0ffee0000", "2026-12-24T11:00:00Z"));
+    for bin in ["neo-files", "neo-apollo", "neo-disk"] {
+        world.releases.insert((bin, Channel::Stable), newer.clone());
+    }
+    let world = Arc::new(world);
+    let mut h = harness(world.clone());
+    h.app().handle().board.with_mut(|b| b.proxy = None);
+    let found: Vec<_> = h.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+    for (i, c, f) in found {
+        answer(&mut h, Msg::Looked(i, c, f));
+    }
+    save(&mut h, "installer-being-built");
 }
 
 #[cfg(test)]
@@ -664,6 +702,22 @@ mod tests {
         assert!(row(&h, "apollo").here.is_none() && row(&h, "apollo").offer().is_some(), "an app not here is offered to install");
         assert!(row(&h, "code").running && !row(&h, "files").running);
         assert_eq!(h.app().handle().title.sample(), "Installer — 3 updates");
+    }
+
+    #[test]
+    fn a_release_not_built_for_this_computer_yet_leaves_apps_as_they_are() {
+        let mut world = pretend::sample();
+        let newer = pretend::without_here(pretend::release(Channel::Stable, "0.3.0", "c0ffee0000", "2026-12-24T11:00:00Z"));
+        for bin in ["neo-files", "neo-apollo"] {
+            world.releases.insert((bin, Channel::Stable), newer.clone());
+        }
+        let world = Arc::new(world);
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let (files, apollo) = (row(&h, "files"), row(&h, "apollo"));
+        assert!(files.offer().is_none() && !files.has_update() && files.coming().is_some(), "installed: up to date, not an error");
+        assert!(apollo.offer().is_none() && apollo.coming().is_some(), "not installed: nothing to install yet");
+        assert!(row(&h, "code").has_update() && row(&h, "code").coming().is_none());
     }
 
     #[test]
