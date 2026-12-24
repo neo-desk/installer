@@ -39,6 +39,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - xtask/**
+      - dist/macos/**
       - Cargo.toml
 
 permissions:
@@ -151,6 +152,12 @@ jobs:
       - name: Build and pack
         shell: bash
         run: cargo xtask package --channel "${{ needs.plan.outputs.channel }}" --out out
+
+      # On a Mac, the Installer also comes as a disk image to drag into
+      # Applications once; it updates itself and the other apps from there.
+      - name: Disk image
+        if: matrix.platform == 'macos-aarch64'
+        run: dist/macos/make-dmg.sh out/neo-installer-macos-aarch64 "${{ needs.plan.outputs.version }}" out/neo-installer-macos-aarch64.dmg
 
       - uses: actions/upload-artifact@v4
         with:
