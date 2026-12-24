@@ -56,23 +56,26 @@ plutil -lint "$app/Contents/Info.plist"
 # its own updates keep macOS's permissions.
 codesign --force --deep --sign - --identifier org.neo.Installer -r '=designated => identifier "org.neo.Installer"' "$app"
 codesign --verify --deep --strict "$app"
+codesign -dv "$app" 2>&1 | grep -E '^(Identifier|Signature)='
 
 ln -s /Applications "$stage/Applications"
 
 # A writable image first, to lay out its window; then the compressed one.
 rw="$work/rw.dmg"
 hdiutil create -quiet -volname "Neo Installer" -srcfolder "$stage" -fs HFS+ -format UDRW -ov "$rw"
-mount="$work/mnt"
-mkdir -p "$mount"
-hdiutil attach -quiet -readwrite -noverify -noautoopen -mountpoint "$mount" "$rw"
+# Under /Volumes, where Finder sees it as a disk to lay out.
+mount=$(hdiutil attach -readwrite -noverify -noautoopen "$rw" | grep -o '/Volumes/.*$' | sed 's/[[:space:]]*$//' | head -n1)
+[ -d "$mount" ] || { echo "could not mount $rw"; exit 1; }
+volume=$(basename "$mount")
 cp "$app/Contents/Resources/AppIcon.icns" "$mount/.VolumeIcon.icns"
 SetFile -a C "$mount" 2>/dev/null || true
 # Finder lays out the window: the app on the left, Applications on the
 # right. Without a Finder (or its permission), the image still works; its
 # window is just laid out by Finder's defaults.
-osascript <<OSA || echo "warning: could not lay out the window; it will use Finder's defaults"
+osascript - "$volume" <<'OSA' || echo "warning: could not lay out the window; it will use Finder's defaults"
+on run argv
 tell application "Finder"
-    tell disk "Neo Installer"
+    tell disk (item 1 of argv)
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
@@ -88,7 +91,10 @@ tell application "Finder"
         close
     end tell
 end tell
+end run
 OSA
+[ -f "$mount/.DS_Store" ] && echo "laid out the window"
+ls -la "$mount"
 sync
 hdiutil detach -quiet "$mount" || { sleep 2; hdiutil detach -force "$mount"; }
 rm -f "$out"
