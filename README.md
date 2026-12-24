@@ -32,4 +32,4 @@ On Linux and Windows, download the program for your computer from the same relea
 
 ## Releases and updates
 
-A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). The Installer updates itself like the other apps, and lists itself among them.
+A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). The Mac files follow in the same release once one of GitHub's Macs is free (`.github/workflows/mac.yml`); until then an app on a Mac stays as it is, and the Installer shows a new app as being built. The Installer updates itself like the other apps, and lists itself among them.
