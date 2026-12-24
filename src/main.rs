@@ -1,0 +1,716 @@
+//! The Installer: every Neo app, the version of it on this computer and
+//! the newest on the channel it follows, with a button to install or
+//! update each one, or all of them at once.
+//!
+//!     cargo run -p neo-installer
+//!     cargo run -p neo-installer -- --snapshot target/snapshots
+//!
+//! The apps still update themselves, and each still has its own Install
+//! and Restart buttons in its settings; this is the same done for all of
+//! them from one place. Installing an app that is not here yet puts it in
+//! the app launcher too, as `cargo xtask install` does. What it does to the
+//! computer is in `neo_xtask::launcher`, which `neo install` and `neo
+//! update` use as well.
+
+// Release builds on Windows open no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod world;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use neo::frp::{Behavior, Event, Mut};
+use neo::prelude::*;
+use neo::{Inputs, Outputs, Proxy, Reactive, Size};
+use neo_desktop::control::Commands;
+use neo_desktop::reactive::Shared;
+use neo_desktop::update::{Channel, Record, Release};
+use neo_desktop::{Desktop, DesktopMsg};
+use neo_xtask::catalog::{self, Listing};
+use neo_xtask::launcher::Installed;
+use serde_json::json;
+
+use world::World;
+
+#[derive(Clone, Debug)]
+enum Msg {
+    /// Look at every app's channel again.
+    Refresh,
+    /// What a look at an app's channel found.
+    Looked(usize, Channel, Result<Release, String>),
+    /// Install or update the app.
+    Install(usize),
+    /// Update every app that has an update.
+    UpdateAll,
+    /// What installing the app came to.
+    Installed(usize, Result<Record, String>),
+    /// Have the app follow another channel.
+    Channel(usize, Channel),
+    /// The Settings entry and panel every Neo app has.
+    Desktop(DesktopMsg),
+}
+
+/// What the Installer can be asked to do by name: from a key in its
+/// settings file, a hook, or `neo run installer.…`; and what it says
+/// happened, for `neo watch installer` and hooks.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-installer", "installer")
+        .add("refresh", "Looks at every app's channel again.", || Msg::Refresh)
+        .with("install", "APP", "Installs APP (files, code, …), or updates it if it is here.", |a| app_index(&a.text(0)?).map(Msg::Install))
+        .add("update-all", "Updates every app that has an update.", || Msg::UpdateAll)
+        .with("channel", "APP stable|nightly", "Has APP follow the stable or the nightly channel.", |a| {
+            let channel = a.text(1)?;
+            Ok(Msg::Channel(app_index(&a.text(0)?)?, Channel::parse(&channel).ok_or_else(|| format!("{channel} is not a channel: stable or nightly"))?))
+        })
+        .event("installed", "app, version, updated", "An app was installed, or updated (updated is true).")
+        .event("failed", "app, error", "Installing or updating an app did not work.")
+        .desktop(Msg::Desktop)
+}
+
+/// The place in the catalog of the app `name` names.
+fn app_index(name: &str) -> Result<usize, String> {
+    catalog::find(name).and_then(|l| catalog::ALL.iter().position(|x| x.app.bin == l.app.bin)).ok_or_else(|| format!("there is no Neo app called {name}"))
+}
+
+/// Where a look at an app's channel stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Look {
+    Checking,
+    Found(Release),
+    Failed(String),
+}
+
+/// What installing an app has come to, in this run of the Installer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Work {
+    Idle,
+    Installing(String),
+    /// Put in place: the label of what was installed, and whether the app
+    /// was running then, so has to be opened again to use it.
+    Done {
+        label: String,
+        restart: bool,
+    },
+    Failed(String),
+}
+
+/// One app, as the Installer shows it.
+#[derive(Clone, Debug)]
+struct Row {
+    app: &'static Listing,
+    here: Option<Installed>,
+    channel: Channel,
+    look: Look,
+    work: Work,
+    running: bool,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, o: &Self) -> bool {
+        self.app.app.bin == o.app.app.bin && self.here == o.here && self.channel == o.channel && self.look == o.look && self.work == o.work && self.running == o.running
+    }
+}
+
+impl Row {
+    fn release(&self) -> Option<&Release> {
+        match &self.look {
+            Look::Found(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The release to install: one newer than what is here, or any for an
+    /// app that is not here.
+    fn offer(&self) -> Option<&Release> {
+        let r = self.release()?;
+        match &self.here {
+            None => Some(r),
+            Some(i) => neo_xtask::launcher::is_update(i, r, self.channel).then_some(r),
+        }
+    }
+
+    fn has_update(&self) -> bool {
+        self.here.is_some() && self.offer().is_some()
+    }
+
+    /// Whether the app's channel has had no release yet, as GitHub says of
+    /// a repository that has never released.
+    fn unreleased(&self) -> bool {
+        matches!(&self.look, Look::Failed(e) if e.starts_with("there is no "))
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.work, Work::Installing(_))
+    }
+
+    /// The version on this computer, said for the user.
+    fn installed_label(&self) -> String {
+        match (&self.here, &self.work) {
+            (_, Work::Done { label, .. }) => label.clone(),
+            (None, _) => "Not installed".into(),
+            (Some(i), _) => i.record.as_ref().map_or_else(|| "Version not known yet".into(), Record::label),
+        }
+    }
+}
+
+/// Every app, and what the Installer is doing about them.
+struct Board {
+    rows: Vec<Row>,
+    world: Arc<dyn World>,
+    /// For the threads that look and install to answer through.
+    proxy: Option<Proxy<Msg>>,
+}
+
+impl Board {
+    fn new(world: Arc<dyn World>) -> Self {
+        let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
+        let mut board = Self { rows, world, proxy: None };
+        board.scan();
+        board
+    }
+
+    /// Reads what is installed, the channels and what is running again.
+    /// Returns whether any of it changed.
+    fn scan(&mut self) -> bool {
+        let running = self.world.running();
+        let mut changed = false;
+        let mut look = vec![];
+        for row in &mut self.rows {
+            let here = self.world.installed(row.app);
+            let channel = self.world.channel(row.app, here.as_ref());
+            let is_running = running.iter().any(|r| r == row.app.short());
+            if row.here != here || row.running != is_running {
+                (row.here, row.running, changed) = (here, is_running, true);
+            }
+            if row.channel != channel {
+                // Changed in the app's own settings, or in Settings: the
+                // release found for the old channel is no longer the one.
+                (row.channel, row.look, changed) = (channel, Look::Checking, true);
+                look.push((row.app, channel));
+            }
+        }
+        for (app, channel) in look {
+            self.look_at(app, channel);
+        }
+        changed
+    }
+
+    fn index(&self, app: &Listing) -> usize {
+        self.rows.iter().position(|r| r.app.app.bin == app.app.bin).unwrap_or(0)
+    }
+
+    /// Looks at the app's channel, in a thread that answers with `Looked`.
+    fn look_at(&self, app: &'static Listing, channel: Channel) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        let (world, i) = (self.world.clone(), self.index(app));
+        std::thread::spawn(move || proxy.send(Msg::Looked(i, channel, world.latest(app, channel))));
+    }
+
+    fn refresh(&mut self) -> bool {
+        self.scan();
+        for i in 0..self.rows.len() {
+            self.rows[i].look = Look::Checking;
+            self.look_at(self.rows[i].app, self.rows[i].channel);
+        }
+        true
+    }
+
+    fn install(&mut self, i: usize) -> bool {
+        let Some(row) = self.rows.get(i) else { return false };
+        let (Some(release), false, Some(proxy)) = (row.offer().cloned(), row.busy(), self.proxy.clone()) else { return false };
+        let (world, app) = (self.world.clone(), row.app);
+        self.rows[i].work = Work::Installing(release.label());
+        std::thread::spawn(move || proxy.send(Msg::Installed(i, world.install(app, &release))));
+        true
+    }
+
+    fn step(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Refresh => self.refresh(),
+            Msg::Looked(i, channel, found) => match self.rows.get_mut(i) {
+                // An answer for a channel the app has since left is dropped.
+                Some(row) if row.channel == channel => {
+                    row.look = match found {
+                        Ok(r) => Look::Found(r),
+                        Err(e) => Look::Failed(e),
+                    };
+                    true
+                }
+                _ => false,
+            },
+            Msg::Install(i) => self.install(i),
+            Msg::UpdateAll => {
+                let behind: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].has_update()).collect();
+                behind.into_iter().fold(false, |any, i| self.install(i) | any)
+            }
+            Msg::Installed(i, done) => {
+                let Some(row) = self.rows.get_mut(i) else { return false };
+                row.work = match done {
+                    Ok(record) => {
+                        if row.running {
+                            self.world.nudge(row.app);
+                        }
+                        Work::Done { label: record.label(), restart: row.running }
+                    }
+                    Err(e) => Work::Failed(e),
+                };
+                self.scan();
+                true
+            }
+            Msg::Channel(i, channel) => {
+                let Some(row) = self.rows.get_mut(i) else { return false };
+                if row.channel == channel {
+                    return false;
+                }
+                if let Err(e) = self.world.set_channel(row.app, channel) {
+                    row.work = Work::Failed(e);
+                    return true;
+                }
+                (row.channel, row.look, row.work) = (channel, Look::Checking, Work::Idle);
+                let app = row.app;
+                self.look_at(app, channel);
+                true
+            }
+            Msg::Desktop(_) => false,
+        }
+    }
+}
+
+/// The Installer, as it starts.
+struct App {
+    desktop: Desktop,
+    world: Arc<dyn World>,
+}
+
+/// What a running Installer hands back, for tests to look at.
+#[allow(dead_code)]
+struct Running {
+    board: Mut<Board>,
+    rows: Behavior<Vec<Row>>,
+    title: Behavior<String>,
+    shared: Shared<Msg>,
+}
+
+/// How often what is installed and running is read again, so that an app
+/// that updated itself, or was opened or closed, shows as it is.
+const RESCAN: Duration = Duration::from_secs(2);
+
+impl Reactive for App {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        let shared = Shared::with(&io, self.desktop, commands(), io.ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
+        let board = Mut::new(Board::new(self.world));
+        // Started: the threads can answer now, so every channel is looked at.
+        board.on(&io.started, |b, proxy| {
+            b.proxy = Some(proxy);
+            b.refresh()
+        });
+        board.on(&io.ui, Board::step);
+        board.on(&Event::every(RESCAN), |b, ()| b.scan());
+        let rows = board.map(|b| b.rows.clone());
+
+        // What was installed or failed, for `neo watch` and hooks.
+        let done = io
+            .ui
+            .filter_map(|m| if let Msg::Installed(i, r) = m { Some((i, r)) } else { None })
+            .snapshot(&rows, |(i, r), rows| (rows.get(i).map(|row| row.app.short()).unwrap_or_default(), rows.get(i).is_some_and(|row| row.here.is_some()), r));
+        shared.emit(&done.filter_map(|(app, updated, r)| r.ok().map(|r| (app, updated, r))), "installed", |(app, updated, r)| json!({ "app": app, "version": r.label(), "updated": updated }));
+        shared.emit(&done.filter_map(|(app, _, r)| r.err().map(|e| (app, e))), "failed", |(app, error)| json!({ "app": app, "error": error }));
+
+        let view = rows.map(|rows| page(&rows));
+        let mut out = Outputs::new(shared.with_settings(&view, "Installer Settings", Msg::Desktop));
+        let title = rows.map(|rows| match rows.iter().filter(|r| r.has_update()).count() {
+            0 => "Installer".to_owned(),
+            1 => "Installer — 1 update".to_owned(),
+            n => format!("Installer — {n} updates"),
+        });
+        out.title = title.clone();
+        out.window = WindowSettings { size: Size::new(880.0, 680.0), min_size: Some(Size::new(640.0, 460.0)), app_id: Some("org.neo.Installer".into()), ..Default::default() };
+        out.on_key = shared.on_key(|_| None);
+        shared.dress(&mut out, &io, Msg::Desktop);
+        // The look Chris asked for: dark, flat, with a warm accent and pill
+        // shaped controls, as in the FRP tour; whatever the desktop's scheme.
+        neo::themed(&mut out, &shared.theme(&io).map(|t| Theme { scheme: Scheme::Dark, accent: Accent::Custom { light: Color::hex(0xB4532F), dark: Color::hex(0xD97757) }, ..t }));
+        (out, Running { board, rows, title, shared })
+    }
+}
+
+// The look: flat fills with no borders or shadows, and controls shaped as
+// rounded pills, in the dark tones of the Claude app.
+const WINDOW: u32 = 0x262624;
+const CARD: u32 = 0x30302E;
+const CHIP: u32 = 0x3D3D3A;
+const PILL: f32 = 999.0;
+
+fn card(child: impl Into<Element<Msg>>) -> Container<Msg> {
+    container(child).background(Background::Color(Color::hex(CARD))).radius(18.0)
+}
+
+/// The main action: a pill filled with the accent.
+fn primary(label: &str, msg: Option<Msg>) -> Element<Msg> {
+    button(label).kind(ButtonKind::Accent).radius(PILL).padding([18.0, 7.0]).on_press_maybe(msg).into()
+}
+
+/// A secondary action: a flat pill.
+fn pill(child: impl Into<Element<Msg>>, msg: Option<Msg>) -> Element<Msg> {
+    container(Button::new(child).kind(ButtonKind::Ghost).radius(PILL).padding([14.0, 7.0]).on_press_maybe(msg)).background(Background::Color(Color::hex(CHIP))).radius(PILL).into()
+}
+
+/// Stable or nightly, as a pair of pills in a pill.
+fn channel_switch(i: usize, chosen: Channel, enabled: bool) -> Element<Msg> {
+    let mut pair = row().spacing(2.0);
+    for channel in Channel::ALL {
+        let on = channel == chosen;
+        let b = Button::new(text(channel.name()).role(TextRole::Caption).tone(if on { Tone::Inherit } else { Tone::Muted }))
+            .kind(ButtonKind::Ghost)
+            .radius(PILL)
+            .padding([11.0, 4.0])
+            // The chosen one too, so that it does not look turned off.
+            .on_press_maybe(enabled.then_some(Msg::Channel(i, channel)));
+        pair = pair.push(container(b).background(if on { Background::Color(Color::hex(0x55554F)) } else { Background::None }).radius(PILL));
+    }
+    container(pair).background(Background::Color(Color::hex(CHIP))).radius(PILL).padding(3.0).into()
+}
+
+/// The app's icon: its glyph on its colour, as a small rounded tile.
+fn tile(app: &Listing) -> Element<Msg> {
+    container(icon(app.app.glyph).size(22.0)).background(Background::Color(app.app.bottom)).radius(12.0).width(44.0).height(44.0).center().into()
+}
+
+fn row_view(i: usize, r: &Row) -> Element<Msg> {
+    let name = column().spacing(3.0).width(Length::Fill).push(text(r.app.app.name).role(TextRole::Strong).no_wrap()).push(text(r.app.about()).role(TextRole::Caption).tone(Tone::Muted));
+
+    // The version here, and what is newer, in the shape of the question
+    // they answer: is there anything to do?
+    let installed = r.installed_label();
+    let (versions, tone) = match (&r.look, r.offer(), &r.here) {
+        (_, _, _) if r.busy() => (installed, Tone::Muted),
+        (Look::Checking, _, _) => (format!("{installed} · checking…"), Tone::Muted),
+        (Look::Failed(_), _, _) => (installed, Tone::Muted),
+        (Look::Found(_), Some(new), Some(_)) => (format!("{installed}  →  {}", new.label()), Tone::Accent),
+        (Look::Found(_), Some(new), None) => (format!("{} available", new.label()), Tone::Muted),
+        (Look::Found(_), None, _) => (installed, Tone::Muted),
+    };
+    let versions = text(versions).role(TextRole::Caption).tone(tone).no_wrap();
+
+    let action: Element<Msg> = match (&r.work, r.offer(), &r.here) {
+        (Work::Installing(_), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Installing").tone(Tone::Muted)), None),
+        (_, Some(_), Some(_)) => primary("Update", Some(Msg::Install(i))),
+        (_, Some(_), None) => primary("Install", Some(Msg::Install(i))),
+        (_, None, Some(_)) if r.release().is_some() => {
+            container(row().spacing(6.0).align(Align::Center).push(icon(icons::CHECK).size(14.0).tone(Tone::Muted)).push(text("Up to date").role(TextRole::Caption).tone(Tone::Muted)))
+                .padding([4.0, 7.0])
+                .into()
+        }
+        // A channel that has had no release has nothing to install yet.
+        (_, None, _) if r.unreleased() => container(text("No release yet").role(TextRole::Caption).tone(Tone::Faint).no_wrap()).padding([4.0, 7.0]).into(),
+        (_, _, _) => pill(text("Check again").tone(Tone::Muted), Some(Msg::Refresh)),
+    };
+
+    let line = row()
+        .spacing(16.0)
+        .align(Align::Center)
+        .width(Length::Fill)
+        .push(tile(r.app))
+        .push(name)
+        .push(column().spacing(6.0).align(Align::End).push(versions).push(channel_switch(i, r.channel, !r.busy())))
+        .push(container(action).width(112.0).align_x(Align::End));
+
+    // A line under it for what needs saying: a restart, or what went wrong.
+    let note = match (&r.work, &r.look) {
+        (Work::Failed(e), _) => Some((format!("Could not install: {e}."), Tone::Bad)),
+        (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {} is open: restart it to use it, or use its Restart button.", r.app.app.name), Tone::Accent)),
+        (_, Look::Failed(e)) if !r.unreleased() => Some((format!("Could not look at the {} channel: {e}.", r.channel.key()), Tone::Muted)),
+        _ => None,
+    };
+    let mut body = column().spacing(10.0).width(Length::Fill).push(line);
+    if let Some((words, tone)) = note {
+        body = body.push(container(text(words).role(TextRole::Caption).tone(tone)).padding([0.0, 0.0, 0.0, 60.0]));
+    }
+    card(body).padding([18.0, 14.0]).width(Length::Fill).into()
+}
+
+fn section(title: &str, count: usize) -> Element<Msg> {
+    row()
+        .spacing(8.0)
+        .align(Align::Center)
+        .padding([10.0, 6.0, 2.0, 6.0])
+        .push(text(title).role(TextRole::Label).tone(Tone::Muted))
+        .push(text(count.to_string()).role(TextRole::Caption).tone(Tone::Faint))
+        .into()
+}
+
+/// The window: a heading with the whole picture and the buttons for all,
+/// then the apps, those with something to do first.
+fn page(rows: &[Row]) -> Element<Msg> {
+    let installed = rows.iter().filter(|r| r.here.is_some()).count();
+    let updates = rows.iter().filter(|r| r.has_update()).count();
+    let checking = rows.iter().any(|r| r.look == Look::Checking);
+    let summary = match (updates, checking) {
+        (0, true) => format!("{installed} of {} installed · checking for updates…", rows.len()),
+        (0, false) => format!("{installed} of {} installed · everything is up to date", rows.len()),
+        (1, _) => format!("{installed} of {} installed · 1 update", rows.len()),
+        (n, _) => format!("{installed} of {} installed · {n} updates", rows.len()),
+    };
+    let busy = rows.iter().any(Row::busy);
+    // Those not already being installed.
+    let ready = rows.iter().filter(|r| r.has_update() && !r.busy()).count();
+    let mut actions = row()
+        .spacing(8.0)
+        .align(Align::Center)
+        .push(pill(row().spacing(6.0).align(Align::Center).push(icon(icons::REFRESH_CW).size(14.0).tone(Tone::Muted)).push(text("Check again")), (!busy).then_some(Msg::Refresh)));
+    if ready > 0 {
+        actions = actions.push(primary(&if ready == 1 { "Update".to_owned() } else { format!("Update all {ready}") }, Some(Msg::UpdateAll)));
+    }
+    let heading = row()
+        .align(Align::Center)
+        .width(Length::Fill)
+        .push(column().spacing(4.0).width(Length::Fill).push(text("Neo apps").role(TextRole::Heading)).push(text(summary).role(TextRole::Caption).tone(Tone::Muted)))
+        .push(actions);
+
+    let mut list = column().spacing(8.0).width(Length::Fill);
+    fn behind(r: &Row) -> bool {
+        r.has_update() || (r.here.is_some() && r.busy())
+    }
+    fn current(r: &Row) -> bool {
+        r.here.is_some() && !behind(r)
+    }
+    fn absent(r: &Row) -> bool {
+        r.here.is_none()
+    }
+    type Group = (&'static str, fn(&Row) -> bool);
+    let groups: [Group; 3] = [("Updates", behind), ("Installed", current), ("Not installed", absent)];
+    for (title, belongs) in groups {
+        let members: Vec<usize> = (0..rows.len()).filter(|&i| belongs(&rows[i])).collect();
+        if members.is_empty() {
+            continue;
+        }
+        list = list.push(section(title, members.len()));
+        for i in members {
+            list = list.push(row_view(i, &rows[i]));
+        }
+    }
+    let body = column()
+        .spacing(18.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([24.0, 28.0, 0.0, 28.0])
+        .push(heading)
+        .push(scrollable(container(list).padding([0.0, 0.0, 24.0, 0.0])).height(Length::Fill));
+    container(body).background(Background::Color(Color::hex(WINDOW))).width(Length::Fill).height(Length::Fill).into()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+        snapshots(std::path::PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())));
+        return;
+    }
+    if let Err(e) = neo::run_reactive(App { desktop: Desktop::load(), world: Arc::new(world::Real) }) {
+        eprintln!("neo-installer: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// A computer with some apps installed and releases of all of them, made
+/// up, for snapshots and tests: nothing here touches the real one.
+#[cfg_attr(not(test), allow(dead_code))]
+mod pretend {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Pretend {
+        pub here: Mutex<HashMap<&'static str, Record>>,
+        pub channels: Mutex<HashMap<&'static str, Channel>>,
+        pub releases: HashMap<(&'static str, Channel), Release>,
+        pub running: Vec<String>,
+        pub installs: Mutex<Vec<String>>,
+        pub nudged: Mutex<Vec<String>>,
+    }
+
+    pub fn release(channel: Channel, version: &str, commit: &str, date: &str) -> Release {
+        Release { channel, version: version.into(), commit: commit.into(), date: date.into(), assets: vec![] }
+    }
+
+    pub fn record(r: &Release, bin: &str) -> Record {
+        Record::of_release(r, &PathBuf::from(format!("/home/you/.local/bin/{bin}")))
+    }
+
+    impl World for Pretend {
+        fn installed(&self, app: &Listing) -> Option<Installed> {
+            self.here.lock().unwrap().get(app.app.bin).map(|r| Installed { program: r.program.clone(), record: Some(r.clone()) })
+        }
+        fn channel(&self, app: &Listing, _: Option<&Installed>) -> Channel {
+            self.channels.lock().unwrap().get(app.app.bin).copied().unwrap_or_default()
+        }
+        fn set_channel(&self, app: &Listing, channel: Channel) -> Result<(), String> {
+            self.channels.lock().unwrap().insert(app.app.bin, channel);
+            Ok(())
+        }
+        fn latest(&self, app: &Listing, channel: Channel) -> Result<Release, String> {
+            self.releases.get(&(app.app.bin, channel)).cloned().ok_or_else(|| format!("there is no {} release yet", channel.key()))
+        }
+        fn install(&self, app: &Listing, release: &Release) -> Result<Record, String> {
+            self.installs.lock().unwrap().push(app.app.bin.to_owned());
+            let r = record(release, app.app.bin);
+            self.here.lock().unwrap().insert(app.app.bin, r.clone());
+            Ok(r)
+        }
+        fn running(&self) -> Vec<String> {
+            self.running.clone()
+        }
+        fn nudge(&self, app: &Listing) {
+            self.nudged.lock().unwrap().push(app.short().to_owned());
+        }
+    }
+
+    /// Ten apps installed, two of them behind, one on nightly; NeoCode open.
+    pub fn sample() -> Pretend {
+        let mut p = Pretend { running: vec!["code".into(), "installer".into()], ..Default::default() };
+        let stable = release(Channel::Stable, "0.2.0", "5ab1e00000", "2026-12-20T03:17:00Z");
+        let older = release(Channel::Stable, "0.1.0", "0dd0000000", "2026-12-10T03:17:00Z");
+        let nightly = release(Channel::Nightly, "0.2.0", "a1b2c3d4e5", "2026-12-24T03:17:00Z");
+        for l in catalog::ALL {
+            p.releases.insert((l.app.bin, Channel::Stable), stable.clone());
+            p.releases.insert((l.app.bin, Channel::Nightly), nightly.clone());
+        }
+        let mut here = HashMap::new();
+        for bin in ["neo-files", "neo-terminal", "neo-photos", "neo-videos", "neo-recorder", "neo-monitor", "neo-settings", "neo-launcher", "neo-shell", "neo-installer"] {
+            here.insert(bin, record(&stable, bin));
+        }
+        here.insert("neo-code", record(&older, "neo-code"));
+        here.insert("neo-calculator", record(&older, "neo-calculator"));
+        let old_nightly = release(Channel::Nightly, "0.2.0", "77aa000000", "2026-12-22T03:17:00Z");
+        here.insert("neo-shell", record(&old_nightly, "neo-shell"));
+        p.channels.lock().unwrap().insert("neo-shell", Channel::Nightly);
+        *p.here.lock().unwrap() = here;
+        p
+    }
+}
+
+fn harness(world: Arc<dyn World>) -> neo::testing::ReactiveHarness<App> {
+    let mut desktop = Desktop::load();
+    desktop.appearance.scheme = neo_desktop::SchemePref::Dark;
+    neo::testing::reactive(App { desktop, world }, Size::new(880.0, 680.0)).expect("GPU")
+}
+
+/// Sends `m` to the running Installer as its own thread would.
+#[cfg_attr(not(test), allow(dead_code))]
+fn answer(h: &mut neo::testing::ReactiveHarness<App>, m: Msg) {
+    h.app_mut().send(m);
+}
+
+/// Pictures of the Installer with made-up apps and releases.
+fn snapshots(dir: std::path::PathBuf) {
+    std::fs::create_dir_all(&dir).expect("create snapshot dir");
+    let save = |h: &mut neo::testing::ReactiveHarness<App>, name: &str| {
+        let path = dir.join(format!("{name}.png"));
+        h.save_png(&path, 1.0).expect("write png");
+        println!("wrote {}", path.display());
+    };
+    let world = Arc::new(pretend::sample());
+    let mut h = harness(world.clone());
+    // No threads: what they would answer is sent here.
+    h.app().handle().board.with_mut(|b| b.proxy = None);
+    // Every channel looked at, as the threads would answer.
+    let found: Vec<_> = h.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+    for (i, c, f) in found {
+        answer(&mut h, Msg::Looked(i, c, f));
+    }
+    save(&mut h, "installer");
+    // NeoCode updated while open; NeoCal on its way.
+    let code = app_index("code").unwrap();
+    let rec = world.install(&catalog::ALL[code], &pretend::release(Channel::Stable, "0.2.0", "5ab1e00000", "2026-12-20T03:17:00Z")).unwrap();
+    answer(&mut h, Msg::Installed(code, Ok(rec)));
+    h.app().handle().board.with_mut(|b| b.rows[app_index("calculator").unwrap()].work = Work::Installing("0.2.0".into()));
+    // Something for the window to draw again with.
+    answer(&mut h, Msg::Desktop(DesktopMsg::CloseSettings));
+    save(&mut h, "installer-updating");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn looked(h: &mut neo::testing::ReactiveHarness<App>, world: &pretend::Pretend) {
+        let found: Vec<_> = h.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+        for (i, c, f) in found {
+            answer(h, Msg::Looked(i, c, f));
+        }
+    }
+
+    fn row(h: &neo::testing::ReactiveHarness<App>, app: &str) -> Row {
+        h.app().handle().rows.sample()[app_index(app).unwrap()].clone()
+    }
+
+    #[test]
+    fn each_app_shows_its_version_and_whether_it_has_an_update() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        assert!(h.app().handle().rows.sample().iter().all(|r| r.look == Look::Checking), "nothing found before the looks answer");
+        looked(&mut h, &world);
+        let rows = h.app().handle().rows.sample();
+        let updates: Vec<_> = rows.iter().filter(|r| r.has_update()).map(|r| r.app.short()).collect();
+        assert_eq!(updates, ["code", "calculator", "shell"], "behind on stable twice, and an older nightly");
+        assert_eq!(row(&h, "files").installed_label(), "0.2.0");
+        assert_eq!(row(&h, "shell").installed_label(), "nightly of 2026-12-22 (77aa000)");
+        assert!(row(&h, "apollo").here.is_none() && row(&h, "apollo").offer().is_some(), "an app not here is offered to install");
+        assert!(row(&h, "code").running && !row(&h, "files").running);
+        assert_eq!(h.app().handle().title.sample(), "Installer — 3 updates");
+    }
+
+    #[test]
+    fn installing_puts_it_in_place_and_tells_a_running_app() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        // The harness has no threads to answer, so the install is done here
+        // as the thread would, and its answer sent.
+        let code = app_index("code").unwrap();
+        h.app().handle().board.with_mut(|b| b.proxy = None);
+        let release = row(&h, "code").offer().cloned().unwrap();
+        let rec = world.install(&catalog::ALL[code], &release).unwrap();
+        answer(&mut h, Msg::Installed(code, Ok(rec)));
+        let r = row(&h, "code");
+        assert_eq!(r.work, Work::Done { label: "0.2.0".into(), restart: true });
+        assert!(!r.has_update(), "up to date once installed");
+        assert_eq!(*world.nudged.lock().unwrap(), ["code"], "the open NeoCode is told, so its Restart button shows");
+        answer(&mut h, Msg::Installed(app_index("calculator").unwrap(), Err("the network is down".into())));
+        assert_eq!(row(&h, "calculator").work, Work::Failed("the network is down".into()));
+    }
+
+    #[test]
+    fn changing_channel_saves_it_and_looks_again() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let files = app_index("files").unwrap();
+        answer(&mut h, Msg::Channel(files, Channel::Nightly));
+        assert_eq!(world.channels.lock().unwrap().get("neo-files"), Some(&Channel::Nightly), "kept in the app's own settings");
+        assert_eq!(row(&h, "files").look, Look::Checking);
+        // A late answer for the old channel is dropped; the new one counts.
+        answer(&mut h, Msg::Looked(files, Channel::Stable, world.latest(&catalog::ALL[files], Channel::Stable)));
+        assert_eq!(row(&h, "files").look, Look::Checking);
+        answer(&mut h, Msg::Looked(files, Channel::Nightly, world.latest(&catalog::ALL[files], Channel::Nightly)));
+        assert!(row(&h, "files").has_update(), "a stable build moves to the nightly when the channel changes");
+    }
+
+    #[test]
+    fn commands_name_apps_by_their_short_names() {
+        assert_eq!(app_index("files"), Ok(0));
+        assert_eq!(app_index("System Monitor"), app_index("monitor"));
+        assert!(app_index("nothing").is_err());
+        let c = commands();
+        let names: Vec<_> = c.commands().map(|i| i.name.clone()).collect();
+        for n in ["installer.refresh", "installer.install", "installer.update-all", "installer.channel", "installer.settings", "installer.updates.check"] {
+            assert!(names.iter().any(|x| x == n), "{n} in {names:?}");
+        }
+    }
+}

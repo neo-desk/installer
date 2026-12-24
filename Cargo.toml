@@ -1,0 +1,35 @@
+[package]
+name = "neo-installer"
+description = "Installer: every Neo app with its version, installed and updated from one place"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neo.workspace = true
+neo-desktop.workspace = true
+serde_json = "1.0.151"
+neo-xtask.workspace = true
+
+[workspace]
+resolver = "3"
+members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neo-desk/installer"
+
+# What every Neo app shares, at a revision of github.com/neo-desk/toolkit (a tag
+# once the toolkit has one).
+# To work on both side by side, see `.cargo/local.toml.example`.
+[workspace.dependencies]
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "24818dea790b820670ce786a3b7dbfc2ce26384a" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "24818dea790b820670ce786a3b7dbfc2ce26384a" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "24818dea790b820670ce786a3b7dbfc2ce26384a" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "24818dea790b820670ce786a3b7dbfc2ce26384a" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "24818dea790b820670ce786a3b7dbfc2ce26384a" }
+armature-render = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
+armature = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
