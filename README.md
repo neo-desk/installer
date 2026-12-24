@@ -1,0 +1,29 @@
+# Installer
+
+Every Neo app in one window: the version on this computer, the newest on the channel it follows, and a button to install or update it, or all of them at once. Each app's Stable or Nightly choice is shown and can be changed here; it is the same setting as in the app's own settings and in Settings ▸ Updates.
+
+The apps still update themselves, and each still has its own Install and Restart buttons in its settings when an update arrives. Updating an app that is open puts the new program in place and tells the app, so that its Restart button shows at once.
+
+Installing an app that is not here yet puts it where `cargo xtask install` would, and in the app launcher (a menu entry and icon on Linux, a bundle in `~/Applications` on macOS, a Start menu shortcut on Windows).
+
+Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the revision named in `Cargo.toml`. The list of apps and what installing one does are in the toolkit (`neo_xtask::catalog` and `neo_xtask::launcher`), which `neo apps`, `neo install` and `neo update` use too.
+
+```sh
+cargo run                                   # run it from here
+cargo run -- --snapshot target/snapshots    # pictures of it with made-up apps and releases
+cargo xtask install                         # build it and add it to this computer's app launcher, following stable
+cargo xtask install --from stable           # or install the newest release (or --from nightly)
+cargo test
+```
+
+## Commands
+
+`neo run installer.refresh`, `installer.install APP`, `installer.update-all`, `installer.channel APP stable|nightly`; `neo watch installer installed failed` shows what it installs.
+
+## Trying it without releases
+
+`NEO_UPDATE_URL` stands in for GitHub: with `{repo}` in it, each app's releases are read from their own folder, such as `NEO_UPDATE_URL='file:///tmp/releases/{repo}'` for `/tmp/releases/files/stable/manifest.toml`.
+
+## Releases and updates
+
+A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). The Installer updates itself like the other apps, and lists itself among them.

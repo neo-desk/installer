@@ -1,0 +1,59 @@
+//! What the Installer does to this computer and asks of the internet,
+//! behind one trait, so that tests and snapshots can stand in for both.
+
+use neo_desktop::control::ipc;
+use neo_desktop::update::{Channel, Record, Release};
+use neo_xtask::catalog::Listing;
+use neo_xtask::launcher::{self, Installed};
+use serde_json::json;
+
+pub trait World: Send + Sync {
+    /// The app, if it is on this computer.
+    fn installed(&self, app: &Listing) -> Option<Installed>;
+    /// The channel the app follows.
+    fn channel(&self, app: &Listing, here: Option<&Installed>) -> Channel;
+    /// Has the app follow `channel`, in its own settings file.
+    fn set_channel(&self, app: &Listing, channel: Channel) -> Result<(), String>;
+    /// The newest release of the app on `channel`: slow, so asked from a thread.
+    fn latest(&self, app: &Listing, channel: Channel) -> Result<Release, String>;
+    /// Installs or updates the app to `release`: slow, so done in a thread.
+    fn install(&self, app: &Listing, release: &Release) -> Result<Record, String>;
+    /// The short names of the Neo apps running now.
+    fn running(&self) -> Vec<String>;
+    /// Asks a running app to look for its update, so that its own Restart
+    /// button shows.
+    fn nudge(&self, app: &Listing);
+}
+
+/// This computer, and the apps' releases on GitHub.
+pub struct Real;
+
+impl World for Real {
+    fn installed(&self, app: &Listing) -> Option<Installed> {
+        launcher::installed(app)
+    }
+
+    fn channel(&self, app: &Listing, here: Option<&Installed>) -> Channel {
+        launcher::channel(app, here)
+    }
+
+    fn set_channel(&self, app: &Listing, channel: Channel) -> Result<(), String> {
+        launcher::set_channel(app, channel)
+    }
+
+    fn latest(&self, app: &Listing, channel: Channel) -> Result<Release, String> {
+        launcher::latest(app, channel)
+    }
+
+    fn install(&self, app: &Listing, release: &Release) -> Result<Record, String> {
+        launcher::install(app, release)
+    }
+
+    fn running(&self) -> Vec<String> {
+        ipc::running()
+    }
+
+    fn nudge(&self, app: &Listing) {
+        let _ = ipc::ask(app.short(), &json!({ "run": format!("{}.updates.check", app.short()), "args": [] }));
+    }
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Installer
+GenericName=App Installer
+Comment=See every Neo app's version, and install or update them
+Exec=neo-installer
+Icon=org.neo.Installer
+Terminal=false
+Categories=System;PackageManager;
+Keywords=update;install;upgrade;neo;apps;
+StartupNotify=true
+StartupWMClass=org.neo.Installer
