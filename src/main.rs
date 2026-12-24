@@ -406,7 +406,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
                 .into()
         }
         // A channel that has had no release has nothing to install yet.
-        (_, None, _) if r.unreleased() => container(text(format!("No {} release yet", r.channel.key())).role(TextRole::Caption).tone(Tone::Faint)).padding([4.0, 7.0]).into(),
+        (_, None, _) if r.unreleased() => container(text("No release yet").role(TextRole::Caption).tone(Tone::Faint).no_wrap()).padding([4.0, 7.0]).into(),
         (_, _, _) => pill(text("Check again").tone(Tone::Muted), Some(Msg::Refresh)),
     };
 
