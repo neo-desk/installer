@@ -29,6 +29,7 @@ use neo_desktop::update::{Channel, Record, Release};
 use neo_desktop::{Desktop, DesktopMsg};
 use neo_xtask::catalog::{self, Listing};
 use neo_xtask::launcher::{self, Installed};
+use neo_xtask::settings::{self as app_settings, Setting, Value};
 use neo_xtask::uninstall::{Kind, Trace};
 use serde_json::json;
 
@@ -58,6 +59,16 @@ enum Msg {
     Confirm,
     /// Put the question away and do nothing.
     Cancel,
+    /// Show the app's settings.
+    Settings(usize),
+    /// Save the setting at this place on the settings page.
+    SetValue(usize, Value),
+    /// What is typed in a setting's text field, not saved yet.
+    Draft(usize, String),
+    /// Save what was typed in a setting's text field.
+    Commit(usize),
+    /// Back to the list of apps.
+    Back,
     /// What removing, and reinstalling if asked, came to: the version put
     /// back, or none for an app only removed.
     Removed(usize, Result<Option<Record>, String>),
@@ -77,6 +88,8 @@ fn commands() -> Commands<Msg> {
             let channel = a.text(1)?;
             Ok(Msg::Channel(app_index(&a.text(0)?)?, Channel::parse(&channel).ok_or_else(|| format!("{channel} is not a channel: stable or nightly"))?))
         })
+        .with("app-settings", "APP", "Shows APP's settings.", |a| app_index(&a.text(0)?).map(Msg::Settings))
+        .add("back", "Goes back to the list of apps.", || Msg::Back)
         .with("uninstall", "APP", "Asks before removing every copy of APP.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], false)))
         .with("reinstall", "APP", "Asks before removing every copy of APP and installing it again.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], true)))
         .event("installed", "app, version, updated", "An app was installed, or updated (updated is true).")
@@ -126,6 +139,16 @@ struct Ask {
     apps: Vec<(usize, Vec<Trace>)>,
     again: bool,
     with_data: bool,
+}
+
+/// An app's settings page, while it is open: each setting with its value,
+/// what is typed and not saved yet, and what went wrong saving.
+#[derive(Clone, Debug, PartialEq)]
+struct Open {
+    app: usize,
+    values: Vec<(Setting, Value)>,
+    drafts: std::collections::HashMap<usize, String>,
+    error: Option<String>,
 }
 
 /// One app, as the Installer shows it.
@@ -214,12 +237,14 @@ struct Board {
     proxy: Option<Proxy<Msg>>,
     /// The question before removing apps, while it is being asked.
     ask: Option<Ask>,
+    /// The app whose settings are shown, while they are.
+    open: Option<Open>,
 }
 
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
         let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
-        let mut board = Self { rows, world, proxy: None, ask: None };
+        let mut board = Self { rows, world, proxy: None, ask: None, open: None };
         board.scan();
         board
     }
@@ -326,6 +351,35 @@ impl Board {
                 self.look_at(app, channel);
                 true
             }
+            Msg::Settings(i) => {
+                let Some(row) = self.rows.get(i).filter(|r| r.here.is_some()) else { return false };
+                self.open = Some(Open { app: i, values: self.world.settings(row.app), drafts: Default::default(), error: None });
+                true
+            }
+            Msg::Back => self.open.take().is_some(),
+            Msg::Draft(k, text) => match &mut self.open {
+                Some(open) => {
+                    open.drafts.insert(k, text);
+                    true
+                }
+                None => false,
+            },
+            Msg::Commit(k) => {
+                let Some(text) = self.open.as_mut().and_then(|o| o.drafts.remove(&k)) else { return false };
+                self.step(Msg::SetValue(k, Value::Text(text)))
+            }
+            Msg::SetValue(k, value) => {
+                let Some(open) = &mut self.open else { return false };
+                let Some((setting, _)) = open.values.get(k).cloned() else { return false };
+                let app = self.rows[open.app].app;
+                open.error = self.world.set_setting(app, &setting, &value).err();
+                // Read back, as the app will read it: a number kept in range.
+                open.values = self.world.settings(app);
+                open.drafts.remove(&k);
+                // A channel changed here is the row's too.
+                self.scan();
+                true
+            }
             Msg::Remove(apps, again) => {
                 let apps: Vec<(usize, Vec<Trace>)> = apps.into_iter().filter(|&i| self.rows.get(i).is_some_and(Row::removable)).map(|i| (i, self.world.traces(self.rows[i].app))).collect();
                 if apps.is_empty() {
@@ -420,7 +474,7 @@ impl Reactive for App {
         shared.emit(&done.filter_map(|(app, updated, r)| r.ok().map(|r| (app, updated, r))), "installed", |(app, updated, r)| json!({ "app": app, "version": r.label(), "updated": updated }));
         shared.emit(&done.filter_map(|(app, _, r)| r.err().map(|e| (app, e))), "failed", |(app, error)| json!({ "app": app, "error": error }));
 
-        let view = board.map(|b| page(&b.rows, b.ask.as_ref()));
+        let view = board.map(|b| page(&b.rows, b.ask.as_ref(), b.open.as_ref()));
         let mut out = Outputs::new(shared.with_settings(&view, "Installer Settings", Msg::Desktop));
         let title = rows.map(|rows| match rows.iter().filter(|r| r.has_update()).count() {
             0 => "Installer".to_owned(),
@@ -547,6 +601,10 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
     } else {
         under = under.push(container(text("")).width(Length::Fill));
     }
+    if r.here.is_some() && !r.busy() {
+        under = under.push(quiet("Settings", Msg::Settings(i)));
+        any = true;
+    }
     if r.removable() {
         under = under.push(quiet("Reinstall", Msg::Remove(vec![i], true))).push(quiet("Uninstall", Msg::Remove(vec![i], false)));
         any = true;
@@ -569,9 +627,12 @@ fn section(title: &str, count: usize) -> Element<Msg> {
 
 /// The window: a heading with the whole picture and the buttons for all,
 /// then the apps, those with something to do first.
-fn page(rows: &[Row], ask: Option<&Ask>) -> Element<Msg> {
+fn page(rows: &[Row], ask: Option<&Ask>, open: Option<&Open>) -> Element<Msg> {
     if let Some(ask) = ask {
         return frame(confirm(rows, ask));
+    }
+    if let Some(open) = open {
+        return frame(settings_page(rows, open));
     }
     let installed = rows.iter().filter(|r| r.here.is_some()).count();
     let updates = rows.iter().filter(|r| r.has_update()).count();
@@ -637,6 +698,61 @@ fn page(rows: &[Row], ask: Option<&Ask>) -> Element<Msg> {
 fn frame(child: impl Into<Element<Msg>>) -> Element<Msg> {
     let body = column().width(Length::Fill).height(Length::Fill).padding([24.0, 28.0, 0.0, 28.0]).push(scrollable(container(child).padding([0.0, 0.0, 24.0, 0.0]).width(Length::Fill)).height(Length::Fill));
     container(body).background(Background::Color(Color::hex(WINDOW))).width(Length::Fill).height(Length::Fill).into()
+}
+
+/// An app's settings: each with what it does and a control for it, saved as
+/// it is changed, in the app's own settings file, which a running copy of
+/// the app reads again within a second or so.
+fn settings_page(rows: &[Row], open: &Open) -> Element<Msg> {
+    let r = &rows[open.app];
+    let name = r.app.app.name;
+    let path = neo_desktop::config::app_path(r.app.app.bin);
+    let home = neo_desktop::fs::home_dir();
+    let shown = path.strip_prefix(&home).map_or_else(|_| path.display().to_string(), |p| format!("~/{}", p.display()));
+    let heading = row().spacing(12.0).align(Align::Center).push(tile(r.app)).push(
+        column().spacing(4.0).push(text(format!("{name} settings")).role(TextRole::Heading)).push(text(format!("Saved as you change them, in {shown}. {name} takes them up while it is open.")).role(TextRole::Caption).tone(Tone::Muted)),
+    );
+    let mut list = column().spacing(14.0).width(Length::Fill);
+    for (k, (s, value)) in open.values.iter().enumerate() {
+        let words = column().spacing(3.0).width(Length::Fill).push(text(s.label).role(TextRole::Strong)).push(text(s.help).role(TextRole::Caption).tone(Tone::Muted));
+        let control: Element<Msg> = match (s.kind, value) {
+            (app_settings::Kind::Flag(_), Value::Flag(on)) => toggle(*on, move |b| Msg::SetValue(k, Value::Flag(b))).into(),
+            (app_settings::Kind::Choice(options, _), Value::Text(now)) => {
+                let mut pills = row().spacing(2.0);
+                for (v, label) in options {
+                    let on = now == v;
+                    let b = Button::new(text(*label).role(TextRole::Caption).tone(if on { Tone::Inherit } else { Tone::Muted })).kind(ButtonKind::Ghost).radius(PILL).padding([11.0, 4.0]).on_press(Msg::SetValue(k, Value::Text((*v).to_owned())));
+                    pills = pills.push(container(b).background(if on { Background::Color(Color::hex(0x55554F)) } else { Background::None }).radius(PILL));
+                }
+                container(pills).background(Background::Color(Color::hex(CHIP))).radius(PILL).padding(3.0).into()
+            }
+            (app_settings::Kind::Number { min, max, step, .. }, Value::Number(n)) => {
+                let n = *n;
+                let shown = if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") };
+                row()
+                    .spacing(6.0)
+                    .align(Align::Center)
+                    .push(pill(text("−"), (n > min).then(|| Msg::SetValue(k, Value::Number((n - step).max(min))))))
+                    .push(container(text(shown).no_wrap()).width(64.0).center())
+                    .push(pill(text("+"), (n < max).then(|| Msg::SetValue(k, Value::Number((n + step).min(max))))))
+                    .into()
+            }
+            (app_settings::Kind::Text(default), Value::Text(now)) => {
+                let typed = open.drafts.get(&k).cloned().unwrap_or_else(|| now.clone());
+                container(text_input(if default.is_empty() { "None" } else { default }, typed).on_input(move |t| Msg::Draft(k, t)).on_submit(Msg::Commit(k))).width(260.0).into()
+            }
+            _ => text("—").into(),
+        };
+        list = list.push(row().spacing(16.0).align(Align::Center).width(Length::Fill).push(words).push(control));
+    }
+    let mut page = column().spacing(16.0).width(Length::Fill).push(heading).push(card(list).padding([18.0, 16.0]).width(Length::Fill));
+    if open.drafts.keys().any(|k| matches!(open.values.get(*k), Some((s, _)) if matches!(s.kind, app_settings::Kind::Text(_)))) {
+        page = page.push(text("Press Return in a text field to save it.").role(TextRole::Caption).tone(Tone::Muted));
+    }
+    if let Some(e) = &open.error {
+        page = page.push(text(format!("Could not save: {e}.")).role(TextRole::Caption).tone(Tone::Bad));
+    }
+    page.push(row().push(pill(text("Done"), Some(Msg::Back)))).into()
 }
 
 /// The question before apps are removed: everything of them that was
@@ -727,6 +843,8 @@ mod pretend {
         pub nudged: Mutex<Vec<String>>,
         /// What was removed: the app, and whether its data went too.
         pub removed: Mutex<Vec<(String, bool)>>,
+        /// Settings saved: the app, the key and the value.
+        pub saved: Mutex<Vec<(String, String, Value)>>,
     }
 
     /// A release with every app's program for this computer.
@@ -791,6 +909,26 @@ mod pretend {
             let channel = self.channels.lock().unwrap().get(app.app.bin).copied().unwrap_or_default();
             let release = self.releases.get(&(app.app.bin, channel)).cloned().ok_or("no release")?;
             self.install(app, &release)
+        }
+        fn settings(&self, app: &Listing) -> Vec<(Setting, Value)> {
+            let saved = self.saved.lock().unwrap();
+            app_settings::of(app.app.bin)
+                .into_iter()
+                .map(|s| {
+                    let key = s.key.join(".");
+                    let kept = saved.iter().rev().find(|(a, k, _)| a == app.app.bin && *k == key).map(|(_, _, v)| v.clone());
+                    let default = match s.kind {
+                        app_settings::Kind::Flag(d) => Value::Flag(d),
+                        app_settings::Kind::Choice(_, d) | app_settings::Kind::Text(d) => Value::Text(d.to_owned()),
+                        app_settings::Kind::Number { default, .. } => Value::Number(default),
+                    };
+                    (s, kept.unwrap_or(default))
+                })
+                .collect()
+        }
+        fn set_setting(&self, app: &Listing, setting: &Setting, value: &Value) -> Result<(), String> {
+            self.saved.lock().unwrap().push((app.app.bin.to_owned(), setting.key.join("."), value.clone()));
+            Ok(())
         }
         fn running(&self) -> Vec<String> {
             self.running.clone()
@@ -890,6 +1028,12 @@ fn snapshots(dir: std::path::PathBuf) {
     save(&mut h, "installer-reinstall");
     answer(&mut h, Msg::WithData(true));
     save(&mut h, "installer-reinstall-data");
+    answer(&mut h, Msg::Cancel);
+    answer(&mut h, Msg::Settings(app_index("shell").unwrap()));
+    save(&mut h, "installer-settings-shell");
+    answer(&mut h, Msg::Back);
+    answer(&mut h, Msg::Settings(app_index("code").unwrap()));
+    save(&mut h, "installer-settings-code");
 }
 
 #[cfg(test)]
@@ -985,7 +1129,39 @@ mod tests {
         answer(&mut h, Msg::Removed(files, world.reinstall(&catalog::ALL[files], true).map(Some)));
         assert_eq!(row(&h, "files").work, Work::Reinstalled("0.2.0".into()));
         assert!(row(&h, "files").here.is_some());
-        assert_eq!(world.removed.lock().unwrap().last(), Some(&("neo-files".to_owned(), true)));
+        // The other apps' threads run alongside, so look for this one's entry.
+        assert!(world.removed.lock().unwrap().contains(&("neo-files".to_owned(), true)));
+    }
+
+    #[test]
+    fn settings_show_the_apps_own_and_save_a_change() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let code = app_index("code").unwrap();
+        answer(&mut h, Msg::Settings(code));
+        let open = h.app().handle().board.with(|b| b.open.clone()).expect("the settings page is open");
+        assert_eq!(open.app, code);
+        let keys: Vec<_> = open.values.iter().map(|(s, _)| s.key).collect();
+        assert!(keys.contains(&&["editor", "tabSize"][..]) && keys.contains(&&["updates", "channel"][..]));
+        let tab = keys.iter().position(|k| *k == ["editor", "tabSize"]).unwrap();
+        answer(&mut h, Msg::SetValue(tab, Value::Number(2.0)));
+        assert_eq!(world.saved.lock().unwrap().last(), Some(&("neo-code".to_owned(), "editor.tabSize".to_owned(), Value::Number(2.0))));
+        assert_eq!(h.app().handle().board.with(|b| b.open.as_ref().unwrap().values[tab].1.clone()), Value::Number(2.0), "shown as saved");
+        // Text is saved when Enter is pressed, not on each letter.
+        let shell = app_index("shell").unwrap();
+        answer(&mut h, Msg::Back);
+        assert!(h.app().handle().board.with(|b| b.open.is_none()));
+        answer(&mut h, Msg::Settings(shell));
+        let open = h.app().handle().board.with(|b| b.open.clone()).unwrap();
+        let restart = open.values.iter().position(|(s, _)| s.key == ["updates", "restart"]).expect("NeoShell can restart after an update");
+        assert_eq!(open.values[restart].1, Value::Flag(false));
+        answer(&mut h, Msg::SetValue(restart, Value::Flag(true)));
+        assert_eq!(world.saved.lock().unwrap().last(), Some(&("neo-shell".to_owned(), "updates.restart".to_owned(), Value::Flag(true))));
+        // An app that is not here has no settings to show.
+        answer(&mut h, Msg::Back);
+        answer(&mut h, Msg::Settings(app_index("apollo").unwrap()));
+        assert!(h.app().handle().board.with(|b| b.open.is_none()));
     }
 
     #[test]
