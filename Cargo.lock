@@ -1455,8 +1455,8 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.5"
-source = "git+https://github.com/neo-desk/toolkit?rev=e5abfe1f9e9a0578f109468967ab2f2ee8613a8c#e5abfe1f9e9a0578f109468967ab2f2ee8613a8c"
+version = "0.1.6"
+source = "git+https://github.com/neo-desk/toolkit?rev=df668911c8fc687edb10da70574a596aaa25c6da#df668911c8fc687edb10da70574a596aaa25c6da"
 dependencies = [
  "armature",
  "armature-render",
@@ -1465,8 +1465,8 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.5"
-source = "git+https://github.com/neo-desk/toolkit?rev=e5abfe1f9e9a0578f109468967ab2f2ee8613a8c#e5abfe1f9e9a0578f109468967ab2f2ee8613a8c"
+version = "0.1.6"
+source = "git+https://github.com/neo-desk/toolkit?rev=df668911c8fc687edb10da70574a596aaa25c6da#df668911c8fc687edb10da70574a596aaa25c6da"
 dependencies = [
  "chrono",
  "flate2",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "neo-installer"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "neo",
  "neo-desktop",
@@ -1491,16 +1491,16 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.5"
-source = "git+https://github.com/neo-desk/toolkit?rev=e5abfe1f9e9a0578f109468967ab2f2ee8613a8c#e5abfe1f9e9a0578f109468967ab2f2ee8613a8c"
+version = "0.1.6"
+source = "git+https://github.com/neo-desk/toolkit?rev=df668911c8fc687edb10da70574a596aaa25c6da#df668911c8fc687edb10da70574a596aaa25c6da"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.5"
-source = "git+https://github.com/neo-desk/toolkit?rev=e5abfe1f9e9a0578f109468967ab2f2ee8613a8c#e5abfe1f9e9a0578f109468967ab2f2ee8613a8c"
+version = "0.1.6"
+source = "git+https://github.com/neo-desk/toolkit?rev=df668911c8fc687edb10da70574a596aaa25c6da#df668911c8fc687edb10da70574a596aaa25c6da"
 dependencies = [
  "armature-render",
  "neo-desktop",
@@ -3632,7 +3632,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "neo-xtask",
 ]

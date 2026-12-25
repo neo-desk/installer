@@ -1,14 +1,16 @@
-# Installer
+# NeoToolbox
 
 Every Neo app in one window: the version on this computer, the newest on the channel it follows, and a button to install or update it, or all of them at once. Each app's Stable or Nightly choice is shown and can be changed here; it is the same setting as in the app's own settings and in Settings ▸ Updates.
 
 The apps still update themselves, and each still has its own Install and Restart buttons in its settings when an update arrives. Updating an app that is open puts the new program in place and tells the app, so that its Restart button shows at once.
 
-Each installed app can also be uninstalled or reinstalled, and every app reinstalled at once. Both remove every copy of the app on the computer, whether it came from a release or was built from source, including bundles from before the apps were renamed (`Neo Files.app`); the window lists what was found before anything goes. The app's own settings and data (Apollo's memory, Files' bookmarks, NeoShell's reminders, …) go only when that box is ticked; the user's own files and the settings all Neo apps share are never touched. Reinstalling fetches and checks the release before removing anything. The Installer itself is not offered: it updates itself.
+Each installed app can also be uninstalled or reinstalled, and every app reinstalled at once. Both remove every copy of the app on the computer, whether it came from a release or was built from source, including bundles from before the apps were renamed (`Neo Files.app`); the window lists what was found before anything goes. The app's own settings and data (Apollo's memory, Files' bookmarks, NeoShell's reminders, …) go only when that box is ticked; the user's own files and the settings all Neo apps share are never touched. Reinstalling fetches and checks the release before removing anything. NeoToolbox itself is not offered: it updates itself.
 
 Installing an app that is not here yet puts it where `cargo xtask install` would, and in the app launcher (a menu entry and icon on Linux, a bundle in `~/Applications` on macOS, a Start menu shortcut on Windows).
 
 Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the revision named in `Cargo.toml`. The list of apps and what installing one does are in the toolkit (`neo_xtask::catalog` and `neo_xtask::launcher`), which `neo apps`, `neo install` and `neo update` use too.
+
+NeoToolbox was called the Installer. Its program, its repository, its release files and its settings file keep the name `neo-installer`, so a copy installed under the old name updates to NeoToolbox and keeps its settings. The first time the new program runs it renames what was installed: the Mac app, the Linux menu entry and the Windows Start menu shortcut.
 
 ```sh
 cargo run                                   # run it from here
@@ -20,7 +22,7 @@ cargo test
 
 ## Getting it
 
-On a Mac, download `neo-installer-macos-aarch64.dmg` from the [latest release](https://github.com/neo-desk/installer/releases/latest), open it and drag Installer into Applications. That is the one install by hand: from then on the Installer updates itself, and installs and updates the other apps. It is not signed by Apple yet, so the first time it opens macOS blocks it; open it once more from System Settings ▸ Privacy & Security ▸ Open Anyway.
+On a Mac, download `neo-installer-macos-aarch64.dmg` from the [latest release](https://github.com/neo-desk/installer/releases/latest), open it and drag NeoToolbox into Applications. That is the one install by hand: from then on NeoToolbox updates itself, and installs and updates the other apps. It is not signed by Apple yet, so the first time it opens macOS blocks it; open it once more from System Settings ▸ Privacy & Security ▸ Open Anyway.
 
 On Linux and Windows, download the program for your computer from the same release (`neo-installer-linux-x86_64`, `neo-installer-linux-aarch64`, `neo-installer-windows-x86_64.exe`) and run it.
 
@@ -34,4 +36,4 @@ On Linux and Windows, download the program for your computer from the same relea
 
 ## Releases and updates
 
-A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). The Mac files follow in the same release once one of GitHub's Macs is free (`.github/workflows/mac.yml`); until then an app on a Mac stays as it is, and the Installer shows a new app as being built. The Installer updates itself like the other apps, and lists itself among them.
+A tag `vX.Y.Z` matching the version in `Cargo.toml` releases that version on the **stable** channel; `main` is released every night it changes on the **nightly** channel, as the pre-release tagged `nightly` (`.github/workflows/release.yml`). The Mac files follow in the same release once one of GitHub's Macs is free (`.github/workflows/mac.yml`); until then an app on a Mac stays as it is, and NeoToolbox shows a new app as being built. NeoToolbox updates itself like the other apps, and lists itself among them.

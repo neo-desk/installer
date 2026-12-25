@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Installer
+Name=NeoToolbox
 GenericName=App Installer
 Comment=See every Neo app's version, and install or update them
 Exec=neo-installer

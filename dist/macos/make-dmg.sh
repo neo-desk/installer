@@ -1,7 +1,7 @@
 #!/bin/bash
-# Makes the Installer's disk image for macOS: Installer.app beside a
+# Makes NeoToolbox's disk image for macOS: NeoToolbox.app beside a
 # shortcut to Applications, so that it is installed once by dragging it
-# across. After that the Installer updates itself, and every other Neo app,
+# across. After that NeoToolbox updates itself, and every other Neo app,
 # in place.
 #
 #   dist/macos/make-dmg.sh PROGRAM VERSION OUT.dmg
@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 iconset="$here/../icons/macos/org.neo.Installer.iconset"
 work=$(mktemp -d)
 stage="$work/stage"
-app="$stage/Installer.app"
+app="$stage/NeoToolbox.app"
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/neo-installer"
@@ -34,12 +34,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>Installer</string>
+    <key>CFBundleDisplayName</key><string>NeoToolbox</string>
     <key>CFBundleExecutable</key><string>neo-installer</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>org.neo.Installer</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>Installer</string>
+    <key>CFBundleName</key><string>NeoToolbox</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
@@ -62,7 +62,7 @@ ln -s /Applications "$stage/Applications"
 
 # A writable image first, to lay out its window; then the compressed one.
 rw="$work/rw.dmg"
-hdiutil create -quiet -volname "Neo Installer" -srcfolder "$stage" -fs HFS+ -format UDRW -ov "$rw"
+hdiutil create -quiet -volname "NeoToolbox" -srcfolder "$stage" -fs HFS+ -format UDRW -ov "$rw"
 # Under /Volumes, where Finder sees it as a disk to lay out.
 mount=$(hdiutil attach -readwrite -noverify -noautoopen "$rw" | grep -o '/Volumes/.*$' | sed 's/[[:space:]]*$//' | head -n1)
 [ -d "$mount" ] || { echo "could not mount $rw"; exit 1; }
@@ -84,7 +84,7 @@ tell application "Finder"
         set opts to the icon view options of container window
         set arrangement of opts to not arranged
         set icon size of opts to 128
-        set position of item "Installer.app" of container window to {140, 160}
+        set position of item "NeoToolbox.app" of container window to {140, 160}
         set position of item "Applications" of container window to {400, 160}
         update without registering applications
         delay 1

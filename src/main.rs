@@ -475,11 +475,11 @@ impl Reactive for App {
         shared.emit(&done.filter_map(|(app, _, r)| r.err().map(|e| (app, e))), "failed", |(app, error)| json!({ "app": app, "error": error }));
 
         let view = board.map(|b| page(&b.rows, b.ask.as_ref(), b.open.as_ref()));
-        let mut out = Outputs::new(shared.with_settings(&view, "Installer Settings", Msg::Desktop));
+        let mut out = Outputs::new(shared.with_settings(&view, "NeoToolbox Settings", Msg::Desktop));
         let title = rows.map(|rows| match rows.iter().filter(|r| r.has_update()).count() {
-            0 => "Installer".to_owned(),
-            1 => "Installer — 1 update".to_owned(),
-            n => format!("Installer — {n} updates"),
+            0 => "NeoToolbox".to_owned(),
+            1 => "NeoToolbox — 1 update".to_owned(),
+            n => format!("NeoToolbox — {n} updates"),
         });
         out.title = title.clone();
         out.window = WindowSettings { size: Size::new(880.0, 680.0), min_size: Some(Size::new(640.0, 460.0)), app_id: Some("org.neo.Installer".into()), ..Default::default() };
@@ -815,6 +815,15 @@ fn main() {
         snapshots(std::path::PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())));
         return;
     }
+    // Installed under its earlier name, and now updated: it takes its name.
+    let me = neo_xtask::catalog::find("neo-installer").expect("the catalog lists NeoToolbox");
+    if let Ok(exe) = std::env::current_exe() {
+        match neo_xtask::rename::adopt_name(&me.app, &exe, me.entry) {
+            Ok(Some(what)) => eprintln!("neo-installer: {what}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("neo-installer: could not take the name {}: {e}", me.app.name),
+        }
+    }
     if let Err(e) = neo::run_reactive(App { desktop: Desktop::load(), world: Arc::new(world::Real) }) {
         eprintln!("neo-installer: {e}");
         std::process::exit(1);
@@ -1064,7 +1073,7 @@ mod tests {
         assert_eq!(row(&h, "shell").installed_label(), "nightly of 2026-12-22 (77aa000)");
         assert!(row(&h, "apollo").here.is_none() && row(&h, "apollo").offer().is_some(), "an app not here is offered to install");
         assert!(row(&h, "code").running && !row(&h, "files").running);
-        assert_eq!(h.app().handle().title.sample(), "Installer — 3 updates");
+        assert_eq!(h.app().handle().title.sample(), "NeoToolbox — 3 updates");
     }
 
     #[test]
