@@ -112,7 +112,7 @@ fn commands() -> Commands<Msg> {
 
 /// The place in the catalog of the app `name` names.
 fn app_index(name: &str) -> Result<usize, String> {
-    catalog::find(name).and_then(|l| catalog::ALL.iter().position(|x| x.app.bin == l.app.bin)).ok_or_else(|| format!("there is no Neo app called {name}"))
+    catalog::find(name).and_then(|l| catalog::here().position(|x| x.app.bin == l.app.bin)).ok_or_else(|| format!("there is no Neo app called {name}"))
 }
 
 /// Where a look at an app's channel stands.
@@ -268,7 +268,7 @@ struct Board {
 
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
-        let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
+        let rows = catalog::here().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
         let mut board = Self { rows, world, proxy: None, ask: None, open: None, tray: None, tray_here: false, tray_tried: false, tray_said: String::new(), in_sight: true, quit: false };
         board.scan();
         board
@@ -1141,7 +1141,7 @@ fn snapshots(dir: std::path::PathBuf) {
     save(&mut h, "installer");
     // NeoCode updated while open; NeoCal on its way.
     let code = app_index("code").unwrap();
-    let rec = world.install(&catalog::ALL[code], &pretend::release(Channel::Stable, "0.2.0", "5ab1e00000", "2026-12-20T03:17:00Z")).unwrap();
+    let rec = world.install(catalog::here().nth(code).unwrap(), &pretend::release(Channel::Stable, "0.2.0", "5ab1e00000", "2026-12-20T03:17:00Z")).unwrap();
     answer(&mut h, Msg::Installed(code, Ok(rec)));
     h.app().handle().board.with_mut(|b| b.rows[app_index("calculator").unwrap()].work = Work::Installing("0.2.0".into()));
     // Something for the window to draw again with.
@@ -1247,7 +1247,7 @@ mod tests {
         answer(&mut h, Msg::Confirm);
         assert_eq!(row(&h, "files").work, Work::Removing(false));
         // The thread's answer, as it would send it.
-        answer(&mut h, Msg::Removed(files, world.uninstall(&catalog::ALL[files], false).map(|()| None)));
+        answer(&mut h, Msg::Removed(files, world.uninstall(catalog::here().nth(files).unwrap(), false).map(|()| None)));
         let removed = world.removed.lock().unwrap().clone();
         assert!(!removed.is_empty() && removed.iter().all(|r| r == &("neo-files".to_owned(), false)), "{removed:?}");
         let r = row(&h, "files");
@@ -1273,11 +1273,26 @@ mod tests {
         assert_eq!(row(&h, "code").work, Work::Idle);
         assert_eq!(row(&h, "files").work, Work::Removing(true));
         let files = app_index("files").unwrap();
-        answer(&mut h, Msg::Removed(files, world.reinstall(&catalog::ALL[files], true).map(Some)));
+        answer(&mut h, Msg::Removed(files, world.reinstall(catalog::here().nth(files).unwrap(), true).map(Some)));
         assert_eq!(row(&h, "files").work, Work::Reinstalled("0.2.0".into()));
         assert!(row(&h, "files").here.is_some());
         // The other apps' threads run alongside, so look for this one's entry.
         assert!(world.removed.lock().unwrap().contains(&("neo-files".to_owned(), true)));
+    }
+
+    #[test]
+    fn neobar_is_listed_on_linux_only_and_waits_for_its_first_release() {
+        let mut p = pretend::sample();
+        p.releases.retain(|(bin, _), _| *bin != "neo-bar");
+        let world = Arc::new(p);
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let listed = h.app().handle().rows.sample().iter().any(|r| r.app.app.bin == "neo-bar");
+        assert_eq!(listed, cfg!(target_os = "linux"));
+        if listed {
+            let bar = row(&h, "bar");
+            assert!(bar.unreleased() && bar.offer().is_none(), "nothing to install until NeoBar's first release");
+        }
     }
 
     fn with_tray() -> Arc<pretend::Pretend> {
@@ -1380,7 +1395,7 @@ mod tests {
         let code = app_index("code").unwrap();
         h.app().handle().board.with_mut(|b| b.proxy = None);
         let release = row(&h, "code").offer().cloned().unwrap();
-        let rec = world.install(&catalog::ALL[code], &release).unwrap();
+        let rec = world.install(catalog::here().nth(code).unwrap(), &release).unwrap();
         answer(&mut h, Msg::Installed(code, Ok(rec)));
         let r = row(&h, "code");
         assert_eq!(r.work, Work::Done { label: "0.2.0".into(), restart: true });
@@ -1400,9 +1415,9 @@ mod tests {
         assert_eq!(world.channels.lock().unwrap().get("neo-files"), Some(&Channel::Nightly), "kept in the app's own settings");
         assert_eq!(row(&h, "files").look, Look::Checking);
         // A late answer for the old channel is dropped; the new one counts.
-        answer(&mut h, Msg::Looked(files, Channel::Stable, world.latest(&catalog::ALL[files], Channel::Stable)));
+        answer(&mut h, Msg::Looked(files, Channel::Stable, world.latest(catalog::here().nth(files).unwrap(), Channel::Stable)));
         assert_eq!(row(&h, "files").look, Look::Checking);
-        answer(&mut h, Msg::Looked(files, Channel::Nightly, world.latest(&catalog::ALL[files], Channel::Nightly)));
+        answer(&mut h, Msg::Looked(files, Channel::Nightly, world.latest(catalog::here().nth(files).unwrap(), Channel::Nightly)));
         assert!(row(&h, "files").has_update(), "a stable build moves to the nightly when the channel changes");
     }
 
