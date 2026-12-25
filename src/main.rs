@@ -256,6 +256,8 @@ struct Board {
     tray: Option<Box<dyn TrayIcon>>,
     /// Whether the tray that shows the icon is there now (Linux's can go).
     tray_here: bool,
+    /// Whether adding the tray icon was tried.
+    tray_tried: bool,
     /// What the tray icon's menu says last.
     tray_said: String,
     /// Whether the window is in sight.
@@ -267,7 +269,7 @@ struct Board {
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
         let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
-        let mut board = Self { rows, world, proxy: None, ask: None, open: None, tray: None, tray_here: false, tray_said: String::new(), in_sight: true, quit: false };
+        let mut board = Self { rows, world, proxy: None, ask: None, open: None, tray: None, tray_here: false, tray_tried: false, tray_said: String::new(), in_sight: true, quit: false };
         board.scan();
         board
     }
@@ -341,8 +343,13 @@ impl Board {
 
     /// Adds the tray icon. No icon is not fatal: closing the window then
     /// ends NeoToolbox, as before, since nothing could bring it back.
+    /// Tried once, once the threads can answer.
     fn add_tray(&mut self) {
+        if self.tray_tried {
+            return;
+        }
         let Some(proxy) = self.proxy.clone() else { return };
+        self.tray_tried = true;
         self.tray_said = self.status();
         match self.world.tray(&self.tray_said, Box::new(move |action| {
             proxy.send(Msg::Tray(action));
@@ -542,16 +549,22 @@ impl Reactive for App {
         board.on(&io.started, |b, proxy| {
             b.proxy = Some(proxy);
             let changed = b.refresh();
-            b.add_tray();
+            // On macOS the menu bar icon waits for the event loop to run,
+            // which the first message or look shows.
+            if !cfg!(target_os = "macos") {
+                b.add_tray();
+            }
             changed
         });
         board.on(&io.ui, |b, m| {
             let changed = b.step(m);
+            b.add_tray();
             b.tell_tray();
             changed
         });
         board.on(&Event::every(RESCAN), |b, ()| {
             let changed = b.scan();
+            b.add_tray();
             b.tell_tray();
             changed
         });
