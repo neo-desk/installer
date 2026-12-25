@@ -9,6 +9,18 @@ use neo_xtask::settings::{self, Setting, Value};
 use neo_xtask::uninstall::{self, Trace};
 use serde_json::json;
 
+/// NeoToolbox's icon in the tray, once added.
+pub trait TrayIcon {
+    /// Shows what it found, in its menu.
+    fn update(&self, status: &str);
+}
+
+impl TrayIcon for crate::tray::Tray {
+    fn update(&self, status: &str) {
+        crate::tray::Tray::update(self, status);
+    }
+}
+
 pub trait World: Send + Sync {
     /// The app, if it is on this computer.
     fn installed(&self, app: &Listing) -> Option<Installed>;
@@ -34,6 +46,9 @@ pub trait World: Send + Sync {
     fn set_setting(&self, app: &Listing, setting: &Setting, value: &Value) -> Result<(), String>;
     /// The short names of the Neo apps running now.
     fn running(&self) -> Vec<String>;
+    /// Adds the tray icon, showing `status`; what is chosen from it is sent.
+    /// An error where there is no tray to show it.
+    fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String>;
     /// Asks a running app to look for its update, so that its own Restart
     /// button shows.
     fn nudge(&self, app: &Listing);
@@ -85,6 +100,10 @@ impl World for Real {
 
     fn running(&self) -> Vec<String> {
         ipc::running()
+    }
+
+    fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String> {
+        crate::tray::Tray::new(status, send).map(|t| Box::new(t) as Box<dyn TrayIcon>)
     }
 
     fn nudge(&self, app: &Listing) {
