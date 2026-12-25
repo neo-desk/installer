@@ -15,6 +15,7 @@
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod tray;
 mod world;
 
 use std::sync::Arc;
@@ -33,7 +34,8 @@ use neo_xtask::settings::{self as app_settings, Setting, Value};
 use neo_xtask::uninstall::{Kind, Trace};
 use serde_json::json;
 
-use world::World;
+use tray::TrayAction;
+use world::{TrayIcon, World};
 
 #[derive(Clone, Debug)]
 enum Msg {
@@ -59,6 +61,14 @@ enum Msg {
     Confirm,
     /// Put the question away and do nothing.
     Cancel,
+    /// Bring the window into sight.
+    Show,
+    /// Put the window out of sight, with NeoToolbox still running in the tray.
+    Hide,
+    /// Chosen from the tray icon's menu, or what became of the tray.
+    Tray(TrayAction),
+    /// End NeoToolbox.
+    Quit,
     /// Show the app's settings.
     Settings(usize),
     /// Save the setting at this place on the settings page.
@@ -82,6 +92,9 @@ enum Msg {
 fn commands() -> Commands<Msg> {
     Commands::new("neo-installer", "installer")
         .add("refresh", "Looks at every app's channel again.", || Msg::Refresh)
+        .add("show", "Brings the window into sight.", || Msg::Show)
+        .add("hide", "Puts the window out of sight, with NeoToolbox still running in the tray.", || Msg::Hide)
+        .add("quit", "Ends NeoToolbox.", || Msg::Quit)
         .with("install", "APP", "Installs APP (files, code, …), or updates it if it is here.", |a| app_index(&a.text(0)?).map(Msg::Install))
         .add("update-all", "Updates every app that has an update.", || Msg::UpdateAll)
         .with("channel", "APP stable|nightly", "Has APP follow the stable or the nightly channel.", |a| {
@@ -239,12 +252,22 @@ struct Board {
     ask: Option<Ask>,
     /// The app whose settings are shown, while they are.
     open: Option<Open>,
+    /// The tray icon, where there is a tray to show it.
+    tray: Option<Box<dyn TrayIcon>>,
+    /// Whether the tray that shows the icon is there now (Linux's can go).
+    tray_here: bool,
+    /// What the tray icon's menu says last.
+    tray_said: String,
+    /// Whether the window is in sight.
+    in_sight: bool,
+    /// Asked to end.
+    quit: bool,
 }
 
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
         let rows = catalog::ALL.iter().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
-        let mut board = Self { rows, world, proxy: None, ask: None, open: None };
+        let mut board = Self { rows, world, proxy: None, ask: None, open: None, tray: None, tray_here: false, tray_said: String::new(), in_sight: true, quit: false };
         board.scan();
         board
     }
@@ -304,8 +327,66 @@ impl Board {
         true
     }
 
+    /// What NeoToolbox found, in a line for the tray icon's menu.
+    fn status(&self) -> String {
+        if self.rows.iter().any(|r| matches!(r.look, Look::Checking)) {
+            return "Checking for updates…".to_owned();
+        }
+        match self.rows.iter().filter(|r| r.has_update()).count() {
+            0 => "Everything is up to date".to_owned(),
+            1 => "1 update ready".to_owned(),
+            n => format!("{n} updates ready"),
+        }
+    }
+
+    /// Adds the tray icon. No icon is not fatal: closing the window then
+    /// ends NeoToolbox, as before, since nothing could bring it back.
+    fn add_tray(&mut self) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        self.tray_said = self.status();
+        match self.world.tray(&self.tray_said, Box::new(move |action| {
+            proxy.send(Msg::Tray(action));
+        })) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.tray_here = true;
+            }
+            Err(e) => eprintln!("neo-installer: no tray icon: {e}"),
+        }
+    }
+
+    /// Tells the tray icon what was found, when that has changed.
+    fn tell_tray(&mut self) {
+        let now = self.status();
+        if let Some(tray) = &self.tray
+            && now != self.tray_said
+        {
+            tray.update(&now);
+            self.tray_said = now;
+        }
+    }
+
+    /// Closing the window only puts it out of sight while the tray icon
+    /// can bring it back; NeoToolbox goes on checking for updates there.
+    fn on_close(&self) -> Option<Msg> {
+        (self.tray.is_some() && self.tray_here).then_some(Msg::Hide)
+    }
+
     fn step(&mut self, m: Msg) -> bool {
         match m {
+            Msg::Show => !std::mem::replace(&mut self.in_sight, true),
+            Msg::Hide => std::mem::replace(&mut self.in_sight, false),
+            Msg::Quit => !std::mem::replace(&mut self.quit, true),
+            Msg::Tray(TrayAction::Open) => self.step(Msg::Show),
+            Msg::Tray(TrayAction::Check) => self.refresh(),
+            Msg::Tray(TrayAction::Quit) => self.step(Msg::Quit),
+            Msg::Tray(TrayAction::Gone) => {
+                self.tray_here = false;
+                // Out of sight, it could not be reached now.
+                self.step(Msg::Show);
+                true
+            }
+            Msg::Tray(TrayAction::Back) => !std::mem::replace(&mut self.tray_here, true),
             Msg::Refresh => self.refresh(),
             Msg::Looked(i, channel, found) => match self.rows.get_mut(i) {
                 // An answer for a channel the app has since left is dropped.
@@ -460,10 +541,25 @@ impl Reactive for App {
         // Started: the threads can answer now, so every channel is looked at.
         board.on(&io.started, |b, proxy| {
             b.proxy = Some(proxy);
-            b.refresh()
+            let changed = b.refresh();
+            b.add_tray();
+            changed
         });
-        board.on(&io.ui, Board::step);
-        board.on(&Event::every(RESCAN), |b, ()| b.scan());
+        board.on(&io.ui, |b, m| {
+            let changed = b.step(m);
+            b.tell_tray();
+            changed
+        });
+        board.on(&Event::every(RESCAN), |b, ()| {
+            let changed = b.scan();
+            b.tell_tray();
+            changed
+        });
+        // Closing the window, while the tray icon can bring it back, hides it.
+        let close = io.close_requested.snapshot(&board.map(|b| b.on_close()), |(), m| m).filter_map(|m| m);
+        board.on(&close, Board::step);
+        // Opened again while running: from the Dock on a Mac.
+        board.on(&io.reopened, |b, ()| b.step(Msg::Show));
         let rows = board.map(|b| b.rows.clone());
 
         // What was installed or failed, for `neo watch` and hooks.
@@ -483,6 +579,12 @@ impl Reactive for App {
         });
         out.title = title.clone();
         out.window = WindowSettings { size: Size::new(880.0, 680.0), min_size: Some(Size::new(640.0, 460.0)), app_id: Some("org.neo.Installer".into()), ..Default::default() };
+        out.window_state = board.map(|b| WindowState { visible: b.in_sight, ..WindowState::default() });
+        out.keep_open = board.map(|b| b.on_close().is_some());
+        out.should_exit = board.map(|b| b.quit);
+        // NeoToolbox is ended from its tray icon while it has one; the
+        // window's own menu then only puts the window away.
+        out.menus = board.map(|b| vec![Menu::new("File").push(if b.on_close().is_some() { MenuEntry::new("Close Window", Msg::Hide).shortcut(Shortcut::command("w")) } else { MenuEntry::new("Quit NeoToolbox", Msg::Quit).shortcut(Shortcut::command("q")) })]);
         out.on_key = shared.on_key(|_| None);
         shared.dress(&mut out, &io, Msg::Desktop);
         // The look Chris asked for: dark, flat, with a warm accent and pill
@@ -815,6 +917,11 @@ fn main() {
         snapshots(std::path::PathBuf::from(args.get(i + 1).cloned().unwrap_or_else(|| "target/snapshots".into())));
         return;
     }
+    // Opened again while it runs, maybe out of sight in the tray: the copy
+    // that is running shows itself, and this one ends.
+    if neo_desktop::control::ipc::ask("installer", &json!({ "run": "installer.show" })).is_ok() {
+        return;
+    }
     // Installed under its earlier name, and now updated: it takes its name.
     let me = neo_xtask::catalog::find("neo-installer").expect("the catalog lists NeoToolbox");
     if let Ok(exe) = std::env::current_exe() {
@@ -854,6 +961,10 @@ mod pretend {
         pub removed: Mutex<Vec<(String, bool)>>,
         /// Settings saved: the app, the key and the value.
         pub saved: Mutex<Vec<(String, String, Value)>>,
+        /// Whether there is a tray to show the icon.
+        pub tray: bool,
+        /// What the tray icon's menu was told, in turn.
+        pub tray_lines: Arc<Mutex<Vec<String>>>,
     }
 
     /// A release with every app's program for this computer.
@@ -941,6 +1052,20 @@ mod pretend {
         }
         fn running(&self) -> Vec<String> {
             self.running.clone()
+        }
+        fn tray(&self, status: &str, _send: Box<dyn Fn(TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String> {
+            if !self.tray {
+                return Err("no tray here".into());
+            }
+            struct Shown(Arc<Mutex<Vec<String>>>);
+            impl TrayIcon for Shown {
+                fn update(&self, status: &str) {
+                    self.0.lock().unwrap().push(status.to_owned());
+                }
+            }
+            let shown = Shown(self.tray_lines.clone());
+            shown.update(status);
+            Ok(Box::new(shown))
         }
         fn nudge(&self, app: &Listing) {
             self.nudged.lock().unwrap().push(app.short().to_owned());
@@ -1140,6 +1265,65 @@ mod tests {
         assert!(row(&h, "files").here.is_some());
         // The other apps' threads run alongside, so look for this one's entry.
         assert!(world.removed.lock().unwrap().contains(&("neo-files".to_owned(), true)));
+    }
+
+    fn with_tray() -> Arc<pretend::Pretend> {
+        Arc::new(pretend::Pretend { tray: true, ..pretend::sample() })
+    }
+
+    #[test]
+    fn closing_hides_it_when_there_is_a_tray_and_quits_when_there_is_none() {
+        let world = with_tray();
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        assert!(!h.close(), "the window is kept, out of sight");
+        assert!(!h.window_state().visible && !h.should_exit());
+        // With no tray icon there would be no way back to it, so closing ends it.
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        assert!(h.close());
+    }
+
+    #[test]
+    fn opening_it_again_brings_the_window_back() {
+        let world = with_tray();
+        let mut h = harness(world.clone());
+        h.close();
+        h.reopen();
+        assert!(h.window_state().visible, "opened from the Dock");
+        answer(&mut h, Msg::Hide);
+        answer(&mut h, Msg::Tray(TrayAction::Open));
+        assert!(h.window_state().visible, "opened from the tray icon");
+        answer(&mut h, Msg::Hide);
+        answer(&mut h, Msg::Show);
+        assert!(h.window_state().visible, "opened again, which a second launch sends");
+    }
+
+    #[test]
+    fn the_tray_says_what_it_found_checks_again_and_quits_it() {
+        let world = with_tray();
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        assert_eq!(world.tray_lines.lock().unwrap().last().map(String::as_str), Some("3 updates ready"));
+        answer(&mut h, Msg::Tray(TrayAction::Check));
+        assert_eq!(world.tray_lines.lock().unwrap().last().map(String::as_str), Some("Checking for updates…"));
+        looked(&mut h, &world);
+        answer(&mut h, Msg::Tray(TrayAction::Quit));
+        assert!(h.should_exit());
+    }
+
+    #[test]
+    fn when_the_tray_goes_away_the_window_comes_back() {
+        let world = with_tray();
+        let mut h = harness(world.clone());
+        h.close();
+        answer(&mut h, Msg::Tray(TrayAction::Gone));
+        assert!(h.window_state().visible, "nothing else could bring it back");
+        answer(&mut h, Msg::Tray(TrayAction::Back));
+        assert!(!h.close(), "with the tray back, closing hides it again");
+        answer(&mut h, Msg::Tray(TrayAction::Gone));
+        answer(&mut h, Msg::Show);
+        assert!(h.close(), "and while it is away, closing ends it");
     }
 
     #[test]
