@@ -1,6 +1,6 @@
 # NeoToolbox
 
-Every Neo app in one window: the version on this computer, the newest on the channel it follows, and a button to install or update it, or all of them at once. Each app's Stable or Nightly choice is shown and can be changed here; it is the same setting as in the app's own settings and in Settings ▸ Updates.
+Every Neo app in one window: the version on this computer, the newest on the channel it follows, and a button to install or update it, or all of them at once. On Linux the list includes NeoBar, the bar along the top of Neo's own desktop, which is made for Linux only. Each app's Stable or Nightly choice is shown and can be changed here; it is the same setting as in the app's own settings and in Settings ▸ Updates.
 
 The apps still update themselves, and each still has its own Install and Restart buttons in its settings when an update arrives. Updating an app that is open puts the new program in place and tells the app, so that its Restart button shows at once.
 
