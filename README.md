@@ -26,7 +26,7 @@ On Linux and Windows, download the program for your computer from the same relea
 
 ## Commands
 
-`neo run installer.refresh`, `installer.install APP`, `installer.update-all`, `installer.channel APP stable|nightly`, `installer.uninstall APP` and `installer.reinstall APP` (which ask first); `neo watch installer installed failed` shows what it installs.
+`neo run installer.refresh`, `installer.install APP`, `installer.update-all`, `installer.channel APP stable|nightly`, `installer.uninstall APP` and `installer.reinstall APP` (which ask first), `installer.app-settings APP` and `installer.back`; `neo watch installer installed failed` shows what it installs.
 
 ## Trying it without releases
 

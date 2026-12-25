@@ -5,6 +5,7 @@ use neo_desktop::control::ipc;
 use neo_desktop::update::{Channel, Record, Release};
 use neo_xtask::catalog::Listing;
 use neo_xtask::launcher::{self, Installed};
+use neo_xtask::settings::{self, Setting, Value};
 use neo_xtask::uninstall::{self, Trace};
 use serde_json::json;
 
@@ -27,6 +28,10 @@ pub trait World: Send + Sync {
     /// Removes the app as `uninstall` does and installs its channel's
     /// release again: slow, so done in a thread.
     fn reinstall(&self, app: &Listing, with_data: bool) -> Result<Record, String>;
+    /// The app's settings, each with its value now.
+    fn settings(&self, app: &Listing) -> Vec<(Setting, Value)>;
+    /// Saves one of the app's settings, in its own settings file.
+    fn set_setting(&self, app: &Listing, setting: &Setting, value: &Value) -> Result<(), String>;
     /// The short names of the Neo apps running now.
     fn running(&self) -> Vec<String>;
     /// Asks a running app to look for its update, so that its own Restart
@@ -68,6 +73,14 @@ impl World for Real {
 
     fn reinstall(&self, app: &Listing, with_data: bool) -> Result<Record, String> {
         launcher::reinstall(app, with_data)
+    }
+
+    fn settings(&self, app: &Listing) -> Vec<(Setting, Value)> {
+        settings::of(app.app.bin).into_iter().map(|s| (s, settings::read(app.app.bin, &s))).collect()
+    }
+
+    fn set_setting(&self, app: &Listing, setting: &Setting, value: &Value) -> Result<(), String> {
+        settings::write(app.app.bin, setting, value)
     }
 
     fn running(&self) -> Vec<String> {
