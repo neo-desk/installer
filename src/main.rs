@@ -142,6 +142,8 @@ enum Work {
     Failed(String),
     /// Being removed, and installed again when `true`.
     Removing(bool),
+    /// Asking the app to start again failed, and why.
+    NotRestarted(String),
     /// Removed, by this run of the Installer.
     Gone,
     /// Removed and installed again: the label of what was put back.
@@ -487,7 +489,7 @@ impl Board {
             Msg::Restarted(i, r) => {
                 let Some(row) = self.rows.get_mut(i) else { return false };
                 if let Err(e) = r {
-                    (row.restart, row.work) = (Restart::Due, Work::Failed(format!("could not restart {}: {e}", row.app.app.name)));
+                    (row.restart, row.work) = (Restart::Due, Work::NotRestarted(e));
                 }
                 true
             }
@@ -728,7 +730,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         (Work::Removing(again), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text(if *again { "Reinstalling" } else { "Removing" }).tone(Tone::Muted)), None),
         // Updated under it: started again on the new version from here.
         (_, None, Some(_)) if r.restart == Restart::Due => primary("Restart", Some(Msg::Restart(i))),
-        (_, None, Some(_)) if r.restart == Restart::Asked => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Restarting").tone(Tone::Muted)), None),
+        (_, None, Some(_)) if r.restart == Restart::Asked => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Restarting").tone(Tone::Muted).no_wrap()), None),
         (_, None, Some(_)) if matches!(r.restart, Restart::Waiting(_)) => pill(text("Waiting").tone(Tone::Muted), None),
         (_, Some(_), Some(_)) => primary("Update", Some(Msg::Install(i))),
         (_, Some(_), None) => primary("Install", Some(Msg::Install(i))),
@@ -751,12 +753,13 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         .push(tile(r.app))
         .push(name)
         .push(column().spacing(6.0).align(Align::End).push(versions).push(channel_switch(i, r.channel, !r.busy())))
-        .push(container(action).width(112.0).align_x(Align::End));
+        .push(container(action).width(128.0).align_x(Align::End));
 
     // A line under it for what needs saying: a restart, or what went wrong.
     let note = match (&r.work, &r.look) {
         (Work::Failed(e), _) => Some((format!("Could not install: {e}."), Tone::Bad)),
         (Work::NotRemoved(e), _) => Some((format!("Could not finish: {e}."), Tone::Bad)),
+        (Work::NotRestarted(e), _) => Some((format!("Could not restart {}: {e}.", r.app.app.name), Tone::Bad)),
         (Work::Gone, _) => Some((format!("{} was removed.", r.app.app.name), Tone::Muted)),
         (Work::Reinstalled(label), _) => Some((format!("{label} was installed fresh."), Tone::Accent)),
         _ if matches!(r.restart, Restart::Waiting(_)) => Some((format!("{} restarts once {} is saved, so that nothing is lost.", r.app.app.name, if let Restart::Waiting(why) = &r.restart { why.as_str() } else { "" }), Tone::Accent)),
@@ -1403,7 +1406,7 @@ mod tests {
         answer(&mut h, Msg::Restarted(app_index("recorder").unwrap(), Err("NeoCap is not running".into())));
         let r = row(&h, "recorder");
         assert_eq!(r.restart, Restart::Due);
-        assert!(matches!(r.work, Work::Failed(ref e) if e.contains("not running")));
+        assert!(matches!(r.work, Work::NotRestarted(ref e) if e.contains("not running")));
     }
 
     fn with_tray() -> Arc<pretend::Pretend> {
