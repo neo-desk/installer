@@ -46,6 +46,12 @@ pub trait World: Send + Sync {
     fn set_setting(&self, app: &Listing, setting: &Setting, value: &Value) -> Result<(), String>;
     /// The short names of the Neo apps running now.
     fn running(&self) -> Vec<String>;
+    /// Whether the running copy of the app is older than the one installed.
+    fn restart_due(&self, app: &Listing, here: &Installed) -> bool;
+    /// What a restart asked of the running app waits for, if it does.
+    fn restart_waiting(&self, app: &Listing) -> Option<String>;
+    /// Asks the running app to start again on the version installed.
+    fn restart(&self, app: &Listing) -> Result<(), String>;
     /// Adds the tray icon, showing `status`; what is chosen from it is sent.
     /// An error where there is no tray to show it.
     fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String>;
@@ -100,6 +106,18 @@ impl World for Real {
 
     fn running(&self) -> Vec<String> {
         ipc::running()
+    }
+
+    fn restart_due(&self, app: &Listing, here: &Installed) -> bool {
+        launcher::restart_due(app, here)
+    }
+
+    fn restart_waiting(&self, app: &Listing) -> Option<String> {
+        launcher::restart_waiting(app)
+    }
+
+    fn restart(&self, app: &Listing) -> Result<(), String> {
+        launcher::restart(app)
     }
 
     fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String> {

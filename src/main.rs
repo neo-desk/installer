@@ -69,6 +69,10 @@ enum Msg {
     Tray(TrayAction),
     /// End NeoToolbox.
     Quit,
+    /// Restart the app, which was updated while it ran.
+    Restart(usize),
+    /// What asking the app to restart came to.
+    Restarted(usize, Result<(), String>),
     /// Show the app's settings.
     Settings(usize),
     /// Save the setting at this place on the settings page.
@@ -92,6 +96,7 @@ enum Msg {
 fn commands() -> Commands<Msg> {
     Commands::new("neo-installer", "installer")
         .add("refresh", "Looks at every app's channel again.", || Msg::Refresh)
+        .with("restart", "APP", "Starts APP again on the version installed, once it was updated while open.", |a| app_index(&a.text(0)?).map(Msg::Restart))
         .add("show", "Brings the window into sight.", || Msg::Show)
         .add("hide", "Puts the window out of sight, with NeoToolbox still running in the tray.", || Msg::Hide)
         .add("quit", "Ends NeoToolbox.", || Msg::Quit)
@@ -137,6 +142,8 @@ enum Work {
     Failed(String),
     /// Being removed, and installed again when `true`.
     Removing(bool),
+    /// Asking the app to start again failed, and why.
+    NotRestarted(String),
     /// Removed, by this run of the Installer.
     Gone,
     /// Removed and installed again: the label of what was put back.
@@ -173,11 +180,31 @@ struct Row {
     look: Look,
     work: Work,
     running: bool,
+    /// Whether the copy that is running is older than the one installed,
+    /// and so can be restarted on it from here.
+    restart: Restart,
 }
+
+/// Restarting an app that was updated while it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Restart {
+    No,
+    /// It runs an older version than the one installed.
+    Due,
+    /// Asked to start again.
+    Asked,
+    /// Asked, and waiting for what it would lose, as NeoCap waits for a recording.
+    Waiting(String),
+}
+
+/// The apps that can be restarted from their row once updated under them:
+/// NeoCap, as Chris asked. Any app on the toolkit that notes what it runs
+/// could be.
+const RESTARTABLE: &[&str] = &["neo-recorder"];
 
 impl PartialEq for Row {
     fn eq(&self, o: &Self) -> bool {
-        self.app.app.bin == o.app.app.bin && self.here == o.here && self.channel == o.channel && self.look == o.look && self.work == o.work && self.running == o.running
+        self.app.app.bin == o.app.app.bin && self.here == o.here && self.channel == o.channel && self.look == o.look && self.work == o.work && self.running == o.running && self.restart == o.restart
     }
 }
 
@@ -268,7 +295,7 @@ struct Board {
 
 impl Board {
     fn new(world: Arc<dyn World>) -> Self {
-        let rows = catalog::here().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false }).collect();
+        let rows = catalog::here().map(|app| Row { app, here: None, channel: Channel::Stable, look: Look::Checking, work: Work::Idle, running: false, restart: Restart::No }).collect();
         let mut board = Self { rows, world, proxy: None, ask: None, open: None, tray: None, tray_here: false, tray_tried: false, tray_said: String::new(), in_sight: true, quit: false };
         board.scan();
         board
@@ -284,8 +311,15 @@ impl Board {
             let here = self.world.installed(row.app);
             let channel = self.world.channel(row.app, here.as_ref());
             let is_running = running.iter().any(|r| r == row.app.short());
-            if row.here != here || row.running != is_running {
-                (row.here, row.running, changed) = (here, is_running, true);
+            let due = is_running && RESTARTABLE.contains(&row.app.app.bin) && here.as_ref().is_some_and(|h| self.world.restart_due(row.app, h));
+            let restart = match (due, self.world.restart_waiting(row.app), &row.restart) {
+                (false, _, _) => Restart::No,
+                (true, Some(why), _) => Restart::Waiting(why),
+                (true, None, Restart::Asked) => Restart::Asked,
+                (true, None, _) => Restart::Due,
+            };
+            if row.here != here || row.running != is_running || row.restart != restart {
+                (row.here, row.running, row.restart, changed) = (here, is_running, restart, true);
             }
             if row.channel != channel {
                 // Changed in the app's own settings, or in Settings: the
@@ -437,6 +471,26 @@ impl Board {
                 (row.channel, row.look, row.work) = (channel, Look::Checking, Work::Idle);
                 let app = row.app;
                 self.look_at(app, channel);
+                true
+            }
+            Msg::Restart(i) => {
+                let Some(row) = self.rows.get_mut(i).filter(|r| r.restart == Restart::Due) else { return false };
+                row.restart = Restart::Asked;
+                row.work = Work::Idle;
+                let (world, app, proxy) = (self.world.clone(), row.app, self.proxy.clone());
+                std::thread::spawn(move || {
+                    let r = world.restart(app);
+                    if let Some(proxy) = proxy {
+                        proxy.send(Msg::Restarted(i, r));
+                    }
+                });
+                true
+            }
+            Msg::Restarted(i, r) => {
+                let Some(row) = self.rows.get_mut(i) else { return false };
+                if let Err(e) = r {
+                    (row.restart, row.work) = (Restart::Due, Work::NotRestarted(e));
+                }
                 true
             }
             Msg::Settings(i) => {
@@ -674,6 +728,10 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
     let action: Element<Msg> = match (&r.work, r.offer(), &r.here) {
         (Work::Installing(_), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Installing").tone(Tone::Muted)), None),
         (Work::Removing(again), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text(if *again { "Reinstalling" } else { "Removing" }).tone(Tone::Muted)), None),
+        // Updated under it: started again on the new version from here.
+        (_, None, Some(_)) if r.restart == Restart::Due => primary("Restart", Some(Msg::Restart(i))),
+        (_, None, Some(_)) if r.restart == Restart::Asked => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Restarting").tone(Tone::Muted).no_wrap()), None),
+        (_, None, Some(_)) if matches!(r.restart, Restart::Waiting(_)) => pill(text("Waiting").tone(Tone::Muted), None),
         (_, Some(_), Some(_)) => primary("Update", Some(Msg::Install(i))),
         (_, Some(_), None) => primary("Install", Some(Msg::Install(i))),
         (_, None, Some(_)) if r.release().is_some() => {
@@ -695,14 +753,17 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         .push(tile(r.app))
         .push(name)
         .push(column().spacing(6.0).align(Align::End).push(versions).push(channel_switch(i, r.channel, !r.busy())))
-        .push(container(action).width(112.0).align_x(Align::End));
+        .push(container(action).width(128.0).align_x(Align::End));
 
     // A line under it for what needs saying: a restart, or what went wrong.
     let note = match (&r.work, &r.look) {
         (Work::Failed(e), _) => Some((format!("Could not install: {e}."), Tone::Bad)),
         (Work::NotRemoved(e), _) => Some((format!("Could not finish: {e}."), Tone::Bad)),
+        (Work::NotRestarted(e), _) => Some((format!("Could not restart {}: {e}.", r.app.app.name), Tone::Bad)),
         (Work::Gone, _) => Some((format!("{} was removed.", r.app.app.name), Tone::Muted)),
         (Work::Reinstalled(label), _) => Some((format!("{label} was installed fresh."), Tone::Accent)),
+        _ if matches!(r.restart, Restart::Waiting(_)) => Some((format!("{} restarts once {} is saved, so that nothing is lost.", r.app.app.name, if let Restart::Waiting(why) = &r.restart { why.as_str() } else { "" }), Tone::Accent)),
+        _ if r.restart == Restart::Due && r.offer().is_none() => Some((format!("{} is open on an older version. Restart it to use {}.", r.app.app.name, r.installed_label()), Tone::Accent)),
         (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {} is open: restart it to use it, or use its Restart button.", r.app.app.name), Tone::Accent)),
         (_, Look::Failed(e)) if !r.unreleased() => Some((format!("Could not look at the {} channel: {e}.", r.channel.key()), Tone::Muted)),
         _ => None,
@@ -976,6 +1037,12 @@ mod pretend {
         pub saved: Mutex<Vec<(String, String, Value)>>,
         /// Whether there is a tray to show the icon.
         pub tray: bool,
+        /// The apps that run an older version than the one installed.
+        pub restart_due_now: Mutex<Vec<&'static str>>,
+        /// What a restart asked for waits for.
+        pub waiting: Mutex<Option<String>>,
+        /// The apps asked to restart.
+        pub restarts: Mutex<Vec<String>>,
         /// What the tray icon's menu was told, in turn.
         pub tray_lines: Arc<Mutex<Vec<String>>>,
     }
@@ -1065,6 +1132,16 @@ mod pretend {
         }
         fn running(&self) -> Vec<String> {
             self.running.clone()
+        }
+        fn restart_due(&self, app: &Listing, _here: &Installed) -> bool {
+            self.restart_due_now.lock().unwrap().contains(&app.app.bin)
+        }
+        fn restart_waiting(&self, _app: &Listing) -> Option<String> {
+            self.waiting.lock().unwrap().clone()
+        }
+        fn restart(&self, app: &Listing) -> Result<(), String> {
+            self.restarts.lock().unwrap().push(app.app.bin.to_owned());
+            Ok(())
         }
         fn tray(&self, status: &str, _send: Box<dyn Fn(TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String> {
             if !self.tray {
@@ -1293,6 +1370,43 @@ mod tests {
             let bar = row(&h, "bar");
             assert!(bar.unreleased() && bar.offer().is_none(), "nothing to install until NeoBar's first release");
         }
+    }
+
+    #[test]
+    fn neocap_is_restarted_from_its_row_once_updated_under_it_never_losing_a_recording() {
+        let mut p = pretend::sample();
+        p.running.extend(["recorder".into(), "files".into()]);
+        *p.restart_due_now.get_mut().unwrap() = vec!["neo-recorder", "neo-files"];
+        let world = Arc::new(p);
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        assert_eq!(row(&h, "recorder").restart, Restart::Due);
+        assert_eq!(row(&h, "files").restart, Restart::No, "offered for NeoCap only, as asked");
+        answer(&mut h, Msg::Restart(app_index("recorder").unwrap()));
+        // Asked from a thread of its own, as it talks to the app.
+        let asked = std::time::Instant::now();
+        while world.restarts.lock().unwrap().is_empty() && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(world.restarts.lock().unwrap().as_slice(), ["neo-recorder"]);
+        assert_eq!(row(&h, "recorder").restart, Restart::Asked);
+        // Recording when asked: NeoCap waits for the recording, and the row says so.
+        *world.waiting.lock().unwrap() = Some("the recording".into());
+        answer(&mut h, Msg::Refresh);
+        looked(&mut h, &world);
+        assert_eq!(row(&h, "recorder").restart, Restart::Waiting("the recording".into()));
+        // Started again on the new version: nothing left to restart.
+        world.restart_due_now.lock().unwrap().clear();
+        answer(&mut h, Msg::Refresh);
+        assert_eq!(row(&h, "recorder").restart, Restart::No);
+        // A restart that could not be asked for says why, and can be tried again.
+        world.restart_due_now.lock().unwrap().push("neo-recorder");
+        *world.waiting.lock().unwrap() = None;
+        answer(&mut h, Msg::Refresh);
+        answer(&mut h, Msg::Restarted(app_index("recorder").unwrap(), Err("NeoCap is not running".into())));
+        let r = row(&h, "recorder");
+        assert_eq!(r.restart, Restart::Due);
+        assert!(matches!(r.work, Work::NotRestarted(ref e) if e.contains("not running")));
     }
 
     fn with_tray() -> Arc<pretend::Pretend> {
