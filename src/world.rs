@@ -50,6 +50,9 @@ pub trait World: Send + Sync {
     fn restart_due(&self, app: &Listing, here: &Installed) -> bool;
     /// What a restart asked of the running app waits for, if it does.
     fn restart_waiting(&self, app: &Listing) -> Option<String>;
+    /// What restarting the running app warns of, if it does: said before a
+    /// second press restarts it.
+    fn restart_warning(&self, app: &Listing) -> Option<String>;
     /// Asks the running app to start again on the version installed.
     fn restart(&self, app: &Listing) -> Result<(), String>;
     /// Starts NeoToolbox itself again, at once or once nothing would be
@@ -117,6 +120,10 @@ impl World for Real {
 
     fn restart_waiting(&self, app: &Listing) -> Option<String> {
         launcher::restart_waiting(app)
+    }
+
+    fn restart_warning(&self, app: &Listing) -> Option<String> {
+        launcher::restart_warning(app)
     }
 
     fn restart(&self, app: &Listing) -> Result<(), String> {
