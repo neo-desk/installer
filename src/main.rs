@@ -349,6 +349,10 @@ impl Board {
                 // Shown until the app stops warning, as when it sees what
                 // it would stop and waits for it instead.
                 (true, None, Restart::Warned(_)) => self.world.restart_warning(row.app).map_or(Restart::Due, Restart::Warned),
+                // It waited, and now warns rather than restarting, as
+                // NeoTerm does once a program it saw ends: the warning is
+                // said, for one press to restart.
+                (true, None, Restart::Waiting(_)) => self.world.restart_warning(row.app).map_or(Restart::Due, Restart::Warned),
                 (true, None, _) => Restart::Due,
             };
             if row.here != here || row.running != is_running || row.restart != restart {
@@ -1545,6 +1549,15 @@ mod tests {
         *world.warning.lock().unwrap() = None;
         answer(&mut h, Msg::Refresh);
         assert_eq!(row(&h, "terminal").restart, Restart::Due);
+        // Waiting for a program it saw; that ended, it warns of what it
+        // can't see instead of restarting: one press is enough now.
+        *world.waiting.lock().unwrap() = Some("the command running in the terminal finishes".into());
+        answer(&mut h, Msg::Refresh);
+        assert!(matches!(row(&h, "terminal").restart, Restart::Waiting(_)));
+        *world.waiting.lock().unwrap() = None;
+        *world.warning.lock().unwrap() = Some(warning.into());
+        answer(&mut h, Msg::Refresh);
+        assert_eq!(row(&h, "terminal").restart, Restart::Warned(warning.into()));
     }
 
     #[test]
