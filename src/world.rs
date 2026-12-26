@@ -52,6 +52,9 @@ pub trait World: Send + Sync {
     fn restart_waiting(&self, app: &Listing) -> Option<String>;
     /// Asks the running app to start again on the version installed.
     fn restart(&self, app: &Listing) -> Result<(), String>;
+    /// Starts NeoToolbox itself again, at once or once nothing would be
+    /// lost: then it says what it waits for.
+    fn restart_self(&self) -> Option<String>;
     /// Adds the tray icon, showing `status`; what is chosen from it is sent.
     /// An error where there is no tray to show it.
     fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String>;
@@ -118,6 +121,10 @@ impl World for Real {
 
     fn restart(&self, app: &Listing) -> Result<(), String> {
         launcher::restart(app)
+    }
+
+    fn restart_self(&self) -> Option<String> {
+        neo_desktop::update::restart_when_free()
     }
 
     fn tray(&self, status: &str, send: Box<dyn Fn(crate::tray::TrayAction) + Send + Sync>) -> Result<Box<dyn TrayIcon>, String> {
