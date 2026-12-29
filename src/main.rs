@@ -24,7 +24,7 @@ use std::time::Duration;
 use neo::frp::{Behavior, Event, Mut};
 use neo::prelude::*;
 use neo::{Inputs, Outputs, Proxy, Reactive, Size};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::reactive::Shared;
 use neo_desktop::update::{Channel, Record, Release};
 use neo_desktop::{Desktop, DesktopMsg};
@@ -86,6 +86,8 @@ enum Msg {
     /// What removing, and reinstalling if asked, came to: the version put
     /// back, or none for an app only removed.
     Removed(usize, Result<Option<Record>, String>),
+    /// `installer.apps`, answered with every row as it stands.
+    Apps(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(DesktopMsg),
 }
@@ -96,23 +98,60 @@ enum Msg {
 fn commands() -> Commands<Msg> {
     Commands::new("neo-installer", "installer")
         .add("refresh", "Looks at every app's channel again.", || Msg::Refresh)
-        .with("restart", "APP", "Starts APP again on the version installed, once it was updated while open.", |a| app_index(&a.text(0)?).map(Msg::Restart))
+        .effect(Effect::Read)
+        .query("apps", "", &format!("list {APP}"), "Every app NeoToolbox lists: whether it is installed, its version and the newest on its channel, and whether that is an update.", |_, reply| Ok(Msg::Apps(reply)))
+        .effect(Effect::Read)
+        .with("restart", "app: text", "Starts APP again on the version installed, once it was updated while open.", |a| app_index(&a.text(0)?).map(Msg::Restart))
+        .effect(Effect::Change)
         .add("show", "Brings the window into sight.", || Msg::Show)
+        .effect(Effect::Change)
         .add("hide", "Puts the window out of sight, with NeoToolbox still running in the tray.", || Msg::Hide)
+        .effect(Effect::Change)
         .add("quit", "Ends NeoToolbox.", || Msg::Quit)
-        .with("install", "APP", "Installs APP (files, code, …), or updates it if it is here.", |a| app_index(&a.text(0)?).map(Msg::Install))
+        .effect(Effect::Change)
+        .with("install", "app: text", "Installs APP (files, code, …), or updates it if it is here.", |a| app_index(&a.text(0)?).map(Msg::Install))
+        .effect(Effect::Change)
         .add("update-all", "Updates every app that has an update.", || Msg::UpdateAll)
-        .with("channel", "APP stable|nightly", "Has APP follow the stable or the nightly channel.", |a| {
+        .effect(Effect::Change)
+        .with("channel", "app: text, channel: stable|nightly", "Has APP follow the stable or the nightly channel.", |a| {
             let channel = a.text(1)?;
             Ok(Msg::Channel(app_index(&a.text(0)?)?, Channel::parse(&channel).ok_or_else(|| format!("{channel} is not a channel: stable or nightly"))?))
         })
-        .with("app-settings", "APP", "Shows APP's settings.", |a| app_index(&a.text(0)?).map(Msg::Settings))
+        .effect(Effect::Change)
+        .with("app-settings", "app: text", "Shows APP's settings.", |a| app_index(&a.text(0)?).map(Msg::Settings))
+        .effect(Effect::Change)
         .add("back", "Goes back to the list of apps.", || Msg::Back)
-        .with("uninstall", "APP", "Asks before removing every copy of APP.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], false)))
-        .with("reinstall", "APP", "Asks before removing every copy of APP and installing it again.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], true)))
-        .event("installed", "app, version, updated", "An app was installed, or updated (updated is true).")
-        .event("failed", "app, error", "Installing or updating an app did not work.")
+        .effect(Effect::Change)
+        // Each only asks first, but what it asks to do can't be undone.
+        .with("uninstall", "app: text", "Asks before removing every copy of APP.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], false)))
+        .effect(Effect::Outward)
+        .with("reinstall", "app: text", "Asks before removing every copy of APP and installing it again.", |a| app_index(&a.text(0)?).map(|i| Msg::Remove(vec![i], true)))
+        .effect(Effect::Outward)
+        .event("installed", "app: text, version: text, updated: bool", "An app was installed, or updated (updated is true).")
+        .event("failed", "app: text, error: text", "Installing or updating an app did not work.")
         .desktop(Msg::Desktop)
+}
+
+/// An app, as `installer.apps` answers: `app` is its short name, as the
+/// other commands take it; `version` what is installed, `newest` what is
+/// out on its channel for this computer.
+const APP: &str = "{app: text, name: text, installed: bool, version?: text, newest?: text, channel: stable|nightly, update: bool, running: bool}";
+
+fn app_json(r: &Row) -> serde_json::Value {
+    let channel = match r.channel {
+        Channel::Stable => "stable",
+        Channel::Nightly => "nightly",
+    };
+    json!({
+        "app": r.app.short(),
+        "name": r.app.app.name,
+        "installed": r.here.is_some(),
+        "version": r.here.as_ref().and_then(|i| i.record.as_ref()).map(|rec| rec.version.clone()),
+        "newest": r.release().filter(|rel| launcher::built_here(r.app, rel)).map(|rel| rel.version.clone()),
+        "channel": channel,
+        "update": r.has_update(),
+        "running": r.running,
+    })
 }
 
 /// The place in the catalog of the app `name` names.
@@ -620,7 +659,7 @@ impl Board {
                 self.scan();
                 true
             }
-            Msg::Desktop(_) => false,
+            Msg::Desktop(_) | Msg::Apps(_) => false,
         }
     }
 }
@@ -681,6 +720,8 @@ impl Reactive for App {
         // Opened again while running: from the Dock on a Mac.
         board.on(&io.reopened, |b, ()| b.step(Msg::Show));
         let rows = board.map(|b| b.rows.clone());
+        let asked = io.ui.filter_map(|m| if let Msg::Apps(r) = m { Some(r) } else { None });
+        shared.answer(&asked, &rows, |rows| json!(rows.iter().map(app_json).collect::<Vec<_>>()));
 
         // What was installed or failed, for `neo watch` and hooks.
         let done = io
@@ -1690,6 +1731,40 @@ mod tests {
         assert_eq!(row(&h, "files").look, Look::Checking);
         answer(&mut h, Msg::Looked(files, Channel::Nightly, world.latest(catalog::here().nth(files).unwrap(), Channel::Nightly)));
         assert!(row(&h, "files").has_update(), "a stable build moves to the nightly when the channel changes");
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument() {
+        use neo_desktop::control::{Effect, Invocation};
+        let c = commands();
+        let why = c.resolve(&Invocation { name: "installer.channel".into(), args: vec!["files".into(), "beta".into()] }).expect_err("there is no beta channel");
+        assert!(why.contains("(channel) should be one of stable or nightly"), "{why}");
+        let why = c.resolve(&Invocation::new("installer.install")).expect_err("an app is named");
+        assert!(why.contains("needs text as its argument 1 (app)"), "{why}");
+        for info in c.commands() {
+            assert!(info.params.is_some() && info.effect.is_some(), "{} has types and says what it does", info.name);
+        }
+        assert_eq!(c.info("installer.uninstall").and_then(|i| i.effect), Some(Effect::Outward));
+    }
+
+    #[test]
+    fn the_apps_query_answers_with_each_apps_version_and_update() {
+        use neo_desktop::control::Invocation;
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation::new("installer.apps"))).unwrap();
+        h.app_mut().send(m);
+        let got = answer.unwrap().wait().unwrap();
+        let apps = got.as_array().unwrap();
+        assert_eq!(apps.len(), h.app().handle().rows.sample().len());
+        let app = |short: &str| apps.iter().find(|a| a["app"] == short).unwrap_or_else(|| panic!("{short} in {got}")).clone();
+        let code = app("code");
+        assert_eq!((code["installed"].clone(), code["update"].clone(), code["running"].clone(), code["channel"].clone()), (json!(true), json!(true), json!(true), json!("stable")));
+        assert!(code["version"].is_string() && code["newest"].is_string() && code["version"] != code["newest"], "{code}");
+        let apollo = app("apollo");
+        assert_eq!((apollo["installed"].clone(), apollo.get("version")), (json!(false), None));
+        assert_eq!(app("shell")["channel"], "nightly");
     }
 
     #[test]
