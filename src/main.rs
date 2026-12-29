@@ -195,6 +195,10 @@ enum Restart {
     Asked,
     /// Asked, and waiting for what it would lose, as NeoCap waits for a recording.
     Waiting(String),
+    /// Pressed once, for an app that warns of restarting, as NeoTerm on
+    /// Windows can't always see a command running: the warning shows, and
+    /// a second press restarts.
+    Warned(String),
 }
 
 /// NeoToolbox's own program: its row restarts it here, not over its socket.
@@ -210,6 +214,15 @@ fn restart_hold(rows: &[Row]) -> Option<String> {
         (None, _) => format!("{} is removed", first.app.app.name),
         (Some(_), _) => "the apps it is working on are done".to_owned(),
     })
+}
+
+/// Said under a row whose restart waits, or warns before it goes.
+fn restart_note(r: &Row) -> Option<String> {
+    match &r.restart {
+        Restart::Waiting(why) => Some(waiting_note(r.app.app.name, why)),
+        Restart::Warned(warning) => Some(format!("{warning} Press Restart Anyway to restart now.")),
+        _ => None,
+    }
 }
 
 /// Said on a row whose app waits to restart. NeoCap 0.1.5 says only "the
@@ -333,6 +346,13 @@ impl Board {
                 (false, _, _) => Restart::No,
                 (true, Some(why), _) => Restart::Waiting(why),
                 (true, None, Restart::Asked) => Restart::Asked,
+                // Shown until the app stops warning, as when it sees what
+                // it would stop and waits for it instead.
+                (true, None, Restart::Warned(_)) => self.world.restart_warning(row.app).map_or(Restart::Due, Restart::Warned),
+                // It waited, and now warns rather than restarting, as
+                // NeoTerm does once a program it saw ends: the warning is
+                // said, for one press to restart.
+                (true, None, Restart::Waiting(_)) => self.world.restart_warning(row.app).map_or(Restart::Due, Restart::Warned),
                 (true, None, _) => Restart::Due,
             };
             if row.here != here || row.running != is_running || row.restart != restart {
@@ -491,8 +511,15 @@ impl Board {
                 true
             }
             Msg::Restart(i) => {
-                let Some(row) = self.rows.get_mut(i).filter(|r| r.restart == Restart::Due) else { return false };
+                let Some(row) = self.rows.get_mut(i).filter(|r| matches!(r.restart, Restart::Due | Restart::Warned(_))) else { return false };
                 row.work = Work::Idle;
+                // An app that warns of restarting: the first press says so.
+                if row.restart == Restart::Due
+                    && let Some(warning) = self.world.restart_warning(row.app)
+                {
+                    row.restart = Restart::Warned(warning);
+                    return true;
+                }
                 if row.app.app.bin == ME {
                     // Starts again here, or once what it installs is in place.
                     row.restart = match self.world.restart_self() {
@@ -756,6 +783,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         (Work::Removing(again), _, _) => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text(if *again { "Reinstalling" } else { "Removing" }).tone(Tone::Muted)), None),
         // Updated under it: started again on the new version from here.
         (_, None, Some(_)) if r.restart == Restart::Due => primary("Restart", Some(Msg::Restart(i))),
+        (_, None, Some(_)) if matches!(r.restart, Restart::Warned(_)) => Button::new(text("Restart Anyway").no_wrap()).kind(ButtonKind::Accent).radius(PILL).padding([14.0, 7.0]).on_press(Msg::Restart(i)).into(),
         (_, None, Some(_)) if r.restart == Restart::Asked => pill(row().spacing(6.0).align(Align::Center).push(icon(icons::LOADER_CIRCLE).size(14.0).tone(Tone::Muted)).push(text("Restarting").tone(Tone::Muted).no_wrap()), None),
         (_, None, Some(_)) if matches!(r.restart, Restart::Waiting(_)) => pill(text("Waiting").tone(Tone::Muted), None),
         (_, Some(_), Some(_)) => primary("Update", Some(Msg::Install(i))),
@@ -779,7 +807,7 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         .push(tile(r.app))
         .push(name)
         .push(column().spacing(6.0).align(Align::End).push(versions).push(channel_switch(i, r.channel, !r.busy())))
-        .push(container(action).width(128.0).align_x(Align::End));
+        .push(container(action).width(if matches!(r.restart, Restart::Warned(_)) { 150.0 } else { 128.0 }).align_x(Align::End));
 
     // A line under it for what needs saying: a restart, or what went wrong.
     let note = match (&r.work, &r.look) {
@@ -788,7 +816,8 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         (Work::NotRestarted(e), _) => Some((format!("Could not restart {}: {e}.", r.app.app.name), Tone::Bad)),
         (Work::Gone, _) => Some((format!("{} was removed.", r.app.app.name), Tone::Muted)),
         (Work::Reinstalled(label), _) => Some((format!("{label} was installed fresh."), Tone::Accent)),
-        _ if matches!(r.restart, Restart::Waiting(_)) => Some((waiting_note(r.app.app.name, if let Restart::Waiting(why) = &r.restart { why } else { "" }), Tone::Accent)),
+        _ if matches!(r.restart, Restart::Waiting(_)) => restart_note(r).map(|n| (n, Tone::Accent)),
+        _ if matches!(r.restart, Restart::Warned(_)) => restart_note(r).map(|n| (n, Tone::Warn)),
         _ if r.restart == Restart::Due && r.offer().is_none() => Some((format!("{} is open on an older version. Restart it to use {}.", r.app.app.name, r.installed_label()), Tone::Accent)),
         (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {} is open: restart it to use it, or use its Restart button.", r.app.app.name), Tone::Accent)),
         (_, Look::Failed(e)) if !r.unreleased() => Some((format!("Could not look at the {} channel: {e}.", r.channel.key()), Tone::Muted)),
@@ -1067,6 +1096,8 @@ mod pretend {
         pub restart_due_now: Mutex<Vec<&'static str>>,
         /// What a restart asked for waits for.
         pub waiting: Mutex<Option<String>>,
+        /// What restarting warns of.
+        pub warning: Mutex<Option<String>>,
         /// The apps asked to restart.
         pub restarts: Mutex<Vec<String>>,
         /// How often NeoToolbox restarted itself.
@@ -1166,6 +1197,9 @@ mod pretend {
         }
         fn restart_waiting(&self, _app: &Listing) -> Option<String> {
             self.waiting.lock().unwrap().clone()
+        }
+        fn restart_warning(&self, _app: &Listing) -> Option<String> {
+            self.warning.lock().unwrap().clone()
         }
         fn restart(&self, app: &Listing) -> Result<(), String> {
             self.restarts.lock().unwrap().push(app.app.bin.to_owned());
@@ -1290,6 +1324,25 @@ fn snapshots(dir: std::path::PathBuf) {
     answer(&mut h, Msg::Back);
     answer(&mut h, Msg::Settings(app_index("code").unwrap()));
     save(&mut h, "installer-settings-code");
+
+    // NeoTerm on Windows, updated while open, Restart pressed once: it can't
+    // tell whether a command runs, so it warns first.
+    let mut world = pretend::sample();
+    world.running.push("terminal".into());
+    *world.restart_due_now.get_mut().unwrap() = vec!["neo-terminal"];
+    *world.warning.get_mut().unwrap() = Some("On Windows, NeoTerm can't always tell whether a command is still running in its terminal, and restarting would stop it.".into());
+    let world = Arc::new(world);
+    let mut h = harness(world.clone());
+    h.app().handle().board.with_mut(|b| b.proxy = None);
+    let found: Vec<_> = h.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+    for (i, c, f) in found {
+        answer(&mut h, Msg::Looked(i, c, f));
+    }
+    answer(&mut h, Msg::Restart(app_index("terminal").unwrap()));
+    // Tall enough for NeoTerm's row, near the end of the list.
+    h.resize(Size::new(880.0, 2400.0));
+    answer(&mut h, Msg::Desktop(DesktopMsg::CloseSettings));
+    save(&mut h, "installer-restart-warning");
 }
 
 #[cfg(test)]
@@ -1460,6 +1513,51 @@ mod tests {
         assert_eq!(restart_hold(&rows).as_deref(), Some("NeoCal is installed"));
         rows[app_index("files").unwrap()].work = Work::Removing(false);
         assert_eq!(restart_hold(&rows).as_deref(), Some("the apps it is working on are done"));
+    }
+
+    #[test]
+    fn a_restart_the_app_warns_of_asks_to_be_pressed_again() {
+        let warning = "On Windows, NeoTerm can't always tell whether a command is still running in its terminal, and restarting would stop it.";
+        let mut p = pretend::sample();
+        p.running.push("terminal".into());
+        *p.restart_due_now.get_mut().unwrap() = vec!["neo-terminal"];
+        *p.warning.get_mut().unwrap() = Some(warning.into());
+        let world = Arc::new(p);
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let term = app_index("terminal").unwrap();
+        assert_eq!(row(&h, "terminal").restart, Restart::Due);
+        answer(&mut h, Msg::Restart(term));
+        assert_eq!(row(&h, "terminal").restart, Restart::Warned(warning.into()), "the first press warns");
+        assert_eq!(restart_note(&row(&h, "terminal")).as_deref(), Some(format!("{warning} Press Restart Anyway to restart now.").as_str()));
+        answer(&mut h, Msg::Refresh);
+        assert_eq!(row(&h, "terminal").restart, Restart::Warned(warning.into()), "and keeps warning while the app does");
+        assert!(world.restarts.lock().unwrap().is_empty(), "nothing restarted yet");
+        answer(&mut h, Msg::Restart(term));
+        let asked = std::time::Instant::now();
+        while world.restarts.lock().unwrap().is_empty() && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(world.restarts.lock().unwrap().as_slice(), ["neo-terminal"], "the second press restarts");
+        assert_eq!(row(&h, "terminal").restart, Restart::Asked);
+        // Once the app stops warning, as when it sees a command it waits for,
+        // a warning shown goes and one press restarts.
+        world.restarts.lock().unwrap().clear();
+        answer(&mut h, Msg::Restarted(term, Err("gone".into())));
+        answer(&mut h, Msg::Restart(term));
+        assert!(matches!(row(&h, "terminal").restart, Restart::Warned(_)));
+        *world.warning.lock().unwrap() = None;
+        answer(&mut h, Msg::Refresh);
+        assert_eq!(row(&h, "terminal").restart, Restart::Due);
+        // Waiting for a program it saw; that ended, it warns of what it
+        // can't see instead of restarting: one press is enough now.
+        *world.waiting.lock().unwrap() = Some("the command running in the terminal finishes".into());
+        answer(&mut h, Msg::Refresh);
+        assert!(matches!(row(&h, "terminal").restart, Restart::Waiting(_)));
+        *world.waiting.lock().unwrap() = None;
+        *world.warning.lock().unwrap() = Some(warning.into());
+        answer(&mut h, Msg::Refresh);
+        assert_eq!(row(&h, "terminal").restart, Restart::Warned(warning.into()));
     }
 
     #[test]
