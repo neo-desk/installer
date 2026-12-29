@@ -35,10 +35,10 @@ repository = "https://github.com/neo-desk/installer"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "adb675f5306ded3308ace9ec6558b8d295fdb1bd" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "adb675f5306ded3308ace9ec6558b8d295fdb1bd" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "adb675f5306ded3308ace9ec6558b8d295fdb1bd" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "adb675f5306ded3308ace9ec6558b8d295fdb1bd" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "adb675f5306ded3308ace9ec6558b8d295fdb1bd" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "c39638c316be5290e55a9f86bf13fad655cf0a1d" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "c39638c316be5290e55a9f86bf13fad655cf0a1d" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "c39638c316be5290e55a9f86bf13fad655cf0a1d" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "c39638c316be5290e55a9f86bf13fad655cf0a1d" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "c39638c316be5290e55a9f86bf13fad655cf0a1d" }
 armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
 armature = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
