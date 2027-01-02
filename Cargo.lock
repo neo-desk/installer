@@ -1579,8 +1579,8 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=ae6a7cd9b7aec73512740c9d2a087167ef97c20d#ae6a7cd9b7aec73512740c9d2a087167ef97c20d"
 dependencies = [
  "armature",
  "armature-render",
@@ -1589,8 +1589,8 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=ae6a7cd9b7aec73512740c9d2a087167ef97c20d#ae6a7cd9b7aec73512740c9d2a087167ef97c20d"
 dependencies = [
  "chrono",
  "flate2",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "neo-installer"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "ksni",
  "neo",
@@ -1620,16 +1620,16 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=ae6a7cd9b7aec73512740c9d2a087167ef97c20d#ae6a7cd9b7aec73512740c9d2a087167ef97c20d"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=ae6a7cd9b7aec73512740c9d2a087167ef97c20d#ae6a7cd9b7aec73512740c9d2a087167ef97c20d"
 dependencies = [
  "armature-render",
  "neo-desktop",
@@ -3908,7 +3908,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "neo-xtask",
 ]

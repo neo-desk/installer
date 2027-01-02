@@ -1093,8 +1093,14 @@ fn main() {
         return;
     }
     // Installed under its earlier name, and now updated: it takes its name.
+    // A copy left under the old name beside it, such as Installer.app from
+    // an older disk image, goes to the Trash first.
     let me = neo_xtask::catalog::find("neo-installer").expect("the catalog lists NeoToolbox");
     if let Ok(exe) = std::env::current_exe() {
+        match neo_xtask::rename::clear_leftovers(&me.app, &exe) {
+            Ok(done) => done.iter().for_each(|what| eprintln!("neo-installer: {what}")),
+            Err(e) => eprintln!("neo-installer: {e}"),
+        }
         match neo_xtask::rename::adopt_name(&me.app, &exe, me.entry) {
             Ok(Some(what)) => eprintln!("neo-installer: {what}"),
             Ok(None) => {}
@@ -1323,6 +1329,16 @@ fn snapshots(dir: std::path::PathBuf) {
         answer(&mut h, Msg::Looked(i, c, f));
     }
     save(&mut h, "installer");
+    // Every row, Neo Flow's among them, in a window tall enough for all.
+    {
+        let mut all = neo::testing::reactive(App { desktop: { let mut d = Desktop::load(); d.appearance.scheme = neo_desktop::SchemePref::Dark; d }, world: world.clone() }, Size::new(880.0, 2300.0)).expect("GPU");
+        all.app().handle().board.with_mut(|b| b.proxy = None);
+        let found: Vec<_> = all.app().handle().rows.sample().iter().enumerate().map(|(i, r)| (i, r.channel, world.latest(r.app, r.channel))).collect();
+        for (i, c, f) in found {
+            answer(&mut all, Msg::Looked(i, c, f));
+        }
+        save(&mut all, "installer-every-app");
+    }
     // NeoCode updated while open; NeoCal on its way.
     let code = app_index("code").unwrap();
     let rec = world.install(catalog::here().nth(code).unwrap(), &pretend::release(Channel::Stable, "0.2.0", "5ab1e00000", "2026-12-20T03:17:00Z")).unwrap();
@@ -1496,6 +1512,22 @@ mod tests {
             let bar = row(&h, "bar");
             assert!(bar.unreleased() && bar.offer().is_none(), "nothing to install until NeoBar's first release");
         }
+    }
+
+    #[test]
+    fn neo_flow_is_listed_everywhere_and_can_be_installed() {
+        let world = Arc::new(pretend::sample());
+        let mut h = harness(world.clone());
+        looked(&mut h, &world);
+        let flow = row(&h, "flow-editor");
+        assert_eq!(flow.app.app.name, "Neo Flow");
+        assert!(flow.here.is_none() && flow.offer().is_some(), "offered to install");
+        answer(&mut h, Msg::Install(app_index("flow-editor").unwrap()));
+        let asked = std::time::Instant::now();
+        while world.installs.lock().unwrap().is_empty() && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(world.installs.lock().unwrap().as_slice(), ["neo-flow-editor"]);
     }
 
     #[test]
