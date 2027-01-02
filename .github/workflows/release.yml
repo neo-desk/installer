@@ -154,6 +154,18 @@ jobs:
         shell: bash
         run: cargo xtask package --channel "${{ needs.plan.outputs.channel }}" --out out
 
+      # The same program under NeoToolbox's name, for downloading by hand.
+      # The neo-installer files stay, as copies already installed update
+      # from those names.
+      - name: Under NeoToolbox's name
+        shell: bash
+        run: |
+          for f in out/neo-installer-*; do
+            case "$f" in *.toml) continue ;; esac
+            cp "$f" "out/NeoToolbox-${f#out/neo-installer-}"
+          done
+          ls out
+
       - uses: actions/upload-artifact@v4
         with:
           name: neo-${{ matrix.platform }}
@@ -200,7 +212,7 @@ jobs:
           } > manifest.toml
           rm assets-*.toml
           cat manifest.toml
-          sha256sum neo-* > SHA256SUMS
+          sha256sum neo-* NeoToolbox-* > SHA256SUMS
 
       - name: Stable release
         if: env.CHANNEL == 'stable'

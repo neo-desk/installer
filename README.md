@@ -24,9 +24,9 @@ cargo test
 
 ## Getting it
 
-On a Mac, download `neo-installer-macos-aarch64.dmg` from the [latest release](https://github.com/neo-desk/installer/releases/latest), open it and drag NeoToolbox into Applications. That is the one install by hand: from then on NeoToolbox updates itself, and installs and updates the other apps. It is not signed by Apple yet, so the first time it opens macOS blocks it; open it once more from System Settings ▸ Privacy & Security ▸ Open Anyway.
+On a Mac, download `NeoToolbox-macos-aarch64.dmg` from the [latest release](https://github.com/neo-desk/installer/releases/latest), open it and drag NeoToolbox into Applications. That is the one install by hand: from then on NeoToolbox updates itself, and installs and updates the other apps. It is not signed by Apple yet, so the first time it opens macOS blocks it; open it once more from System Settings ▸ Privacy & Security ▸ Open Anyway.
 
-On Linux and Windows, download the program for your computer from the same release (`neo-installer-linux-x86_64`, `neo-installer-linux-aarch64`, `neo-installer-windows-x86_64.exe`) and run it.
+On Linux and Windows, download the program for your computer from the same release (`NeoToolbox-linux-x86_64`, `NeoToolbox-linux-aarch64`, `NeoToolbox-windows-x86_64.exe`) and run it. On Windows the program carries NeoToolbox's name and icon, so Explorer, the taskbar and Task Manager show NeoToolbox. The same files under the old `neo-installer-` names stay in each release, for copies installed before the rename to update from.
 
 ## Commands
 
