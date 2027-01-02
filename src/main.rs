@@ -860,7 +860,9 @@ fn row_view(i: usize, r: &Row) -> Element<Msg> {
         _ if matches!(r.restart, Restart::Waiting(_)) => restart_note(r).map(|n| (n, Tone::Accent)),
         _ if matches!(r.restart, Restart::Warned(_)) => restart_note(r).map(|n| (n, Tone::Warn)),
         _ if r.restart == Restart::Due && r.offer().is_none() => Some((format!("{} is open on an older version. Restart it to use {}.", r.app.app.name, r.installed_label()), Tone::Accent)),
-        (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {} is open: restart it to use it, or use its Restart button.", r.app.app.name), Tone::Accent)),
+        // Open, but with no Restart here: a version from before apps could
+        // say what they run (before Dec 26) can't be restarted from here.
+        (Work::Done { label, restart: true }, _) => Some((format!("{label} is installed. {0} is still open on its older version: quit {0} and open it again to use it.", r.app.app.name), Tone::Accent)),
         (_, Look::Failed(e)) if !r.unreleased() => Some((format!("Could not look at the {} channel: {e}.", r.channel.key()), Tone::Muted)),
         _ => None,
     };

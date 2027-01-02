@@ -113,6 +113,15 @@ jobs:
         if: hashFiles('dist/macos/make-dmg.sh') != ''
         run: dist/macos/make-dmg.sh out/neo-installer-macos-aarch64 "${{ matrix.release.version }}" out/neo-installer-macos-aarch64.dmg
 
+      # The same files under NeoToolbox's name, for downloading by hand.
+      - name: Under NeoToolbox's name
+        run: |
+          for f in out/neo-installer-macos-aarch64*; do
+            case "$f" in *.toml) continue ;; esac
+            cp "$f" "out/NeoToolbox-${f#out/neo-installer-}"
+          done
+          ls out
+
       - name: Add to the release
         if: matrix.release.tag != ''
         working-directory: out

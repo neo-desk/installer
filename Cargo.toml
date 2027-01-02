@@ -1,6 +1,6 @@
 [package]
 name = "neo-installer"
-description = "Installer: every Neo app with its version, installed and updated from one place"
+description = "NeoToolbox: every Neo app with its version, installed and updated from one place"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,6 +18,11 @@ neo-xtask.workspace = true
 tray-icon = { version = "0.26", default-features = false }
 png = "0.18"
 
+# On Windows, the name and icon that Explorer, the taskbar and Task Manager
+# show for the program, in place of its file name.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
@@ -26,7 +31,7 @@ resolver = "3"
 members = ["xtask"]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neo-desk/installer"
@@ -35,10 +40,10 @@ repository = "https://github.com/neo-desk/installer"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "ae6a7cd9b7aec73512740c9d2a087167ef97c20d" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "ae6a7cd9b7aec73512740c9d2a087167ef97c20d" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "ae6a7cd9b7aec73512740c9d2a087167ef97c20d" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "ae6a7cd9b7aec73512740c9d2a087167ef97c20d" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "ae6a7cd9b7aec73512740c9d2a087167ef97c20d" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "9afcf53192935264f7ce3d72af8df716b0bf0d7d" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "9afcf53192935264f7ce3d72af8df716b0bf0d7d" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "9afcf53192935264f7ce3d72af8df716b0bf0d7d" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "9afcf53192935264f7ce3d72af8df716b0bf0d7d" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "9afcf53192935264f7ce3d72af8df716b0bf0d7d" }
 armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
 armature = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
